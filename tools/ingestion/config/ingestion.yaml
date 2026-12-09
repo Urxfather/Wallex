@@ -1,0 +1,49 @@
+# Wallex Automated Wallpaper Ingestion Configuration (non-secret defaults)
+# Secrets (WALLEX_API_URL, WALLEX_ADMIN_TOKEN) belong strictly in `.env`.
+
+network:
+  request_timeout_secs: 30
+  download_timeout_secs: 90
+  max_download_size_mb: 35
+  requests_per_second: 4.0
+  max_concurrent_downloads: 4
+  max_concurrent_uploads: 2
+  retry_attempts: 3
+  retry_backoff_secs: 1.5
+  respect_robots_txt: true
+  user_agent: "WallexIngestionBot/1.0 (+https://github.com/Urxfather/Wallex)"
+
+ai:
+  backend: "openclip"
+  model_name: "ViT-B-32"
+  pretrained: "laion2b_s34b_b79k"
+  device: "auto" # auto | cuda | cpu
+  use_fp16_on_gpu: true
+  confidence_threshold: 0.26
+  tag_confidence_threshold: 0.20
+  max_tags: 8
+
+deduplication:
+  enable_sha256: true
+  enable_perceptual_hash: true
+  phash_max_hamming_distance: 6
+  enable_embedding_similarity: true
+  embedding_cosine_threshold: 0.965
+  check_remote_catalog: true
+
+processing:
+  thumbnail_max_edge: 640
+  thumbnail_format: "WEBP" # WEBP | JPEG
+  thumbnail_quality: 84
+  min_width: 800
+  min_height: 450
+
+licensing:
+  # Attribution metadata is always preserved in D1/reports. Set false to block unverified sources.
+  allow_review_required_sources: true
+
+paths:
+  staging_dir: "staging"
+  models_dir: "models"
+  reports_dir: "reports"
+  state_db_path: "storage/ingestion_state.db"

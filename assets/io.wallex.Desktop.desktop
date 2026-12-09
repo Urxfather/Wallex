@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wallex
+Comment=Native Linux Wallpaper Studio
+Icon=io.wallex.Desktop
+Exec=wallex
+Terminal=false
+Categories=Graphics;Utility;GTK;
+StartupWMClass=io.wallex.Desktop

@@ -1,0 +1,39 @@
+# Build & Rust artifacts
+/target/
+**/*.rs.bk
+
+# Secrets & local environment files
+.env
+.env.*
+!.env.example
+
+# Python artifacts & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Ingestion runtime caches, weights, staging & databases
+tools/ingestion/models/*
+!tools/ingestion/models/.gitkeep
+tools/ingestion/staging/*
+!tools/ingestion/staging/.gitkeep
+tools/ingestion/reports/*
+!tools/ingestion/reports/.gitkeep
+tools/ingestion/storage/*.db*
+tools/ingestion/storage/*.sqlite*
+tools/ingestion/*.db
+tools/ingestion/*.db-wal
+tools/ingestion/*.db-shm
+tools/ingestion/*.sqlite*
+
+# Packaging & local agent/wrangler state
+.wrangler/
+.claude/
+*.rpm
+rpmbuild/
+
+# OS / Editor metadata
+.DS_Store
+.directory

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="m_bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#52525b"/>
+      <stop offset=".55" stop-color="#3f3f46"/>
+      <stop offset="1" stop-color="#27272a"/>
+    </linearGradient>
+    <linearGradient id="m_gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".03"/>
+    </linearGradient>
+    <radialGradient id="m_glow" cx=".5" cy="1" r=".65">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="m_sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e4e4e7"/>
+      <stop offset="1" stop-color="#a1a1aa"/>
+    </linearGradient>
+    <linearGradient id="m_sheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".40"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".05"/>
+    </linearGradient>
+    <linearGradient id="m_bar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d4d4d8"/>
+    </linearGradient>
+    <clipPath id="m_icon"><rect x="8" y="8" width="112" height="112" rx="26"/></clipPath>
+    <clipPath id="m_card"><rect x="24" y="28" width="80" height="62" rx="10"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#m_bg)"/>
+  <g clip-path="url(#m_icon)">
+    <rect x="8" y="70" width="112" height="50" fill="url(#m_glow)"/>
+    <path d="M8 38 Q8 8 38 8 H90 Q120 8 120 38 Q64 70 8 38 Z" fill="url(#m_gloss)"/>
+  </g>
+  <rect x="9" y="9" width="110" height="110" rx="25" fill="none" stroke="#ffffff" stroke-opacity=".42" stroke-width="1.5"/>
+  <g clip-path="url(#m_card)">
+    <rect x="24" y="28" width="80" height="62" fill="url(#m_sky)"/>
+    <circle cx="76" cy="52" r="11" fill="#ffffff" fill-opacity=".88"/>
+    <path d="M24 90 L24 70 Q48 52 70 68 T104 62 L104 90 Z" fill="#52525b"/>
+    <path d="M24 90 L24 80 Q50 68 74 80 T104 76 L104 90 Z" fill="#27272a"/>
+    <path d="M24 28 H104 L24 72 Z" fill="url(#m_sheen)"/>
+  </g>
+  <rect x="24" y="28" width="80" height="62" rx="10" fill="none" stroke="#ffffff" stroke-opacity=".88" stroke-width="3"/>
+  <rect x="38" y="102" width="52" height="6" rx="3" fill="url(#m_bar)"/>
+  <rect x="41" y="103" width="46" height="2" rx="1" fill="#ffffff" opacity=".85"/>
+</svg>

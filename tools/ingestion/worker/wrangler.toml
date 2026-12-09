@@ -1,0 +1,14 @@
+name = "wallex-api"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wallex-db"
+database_id = "816d09b0-5967-4910-9c1a-255197806988"
+
+[vars]
+IMAGEKIT_URL_ENDPOINT = "https://ik.imagekit.io/wallex"
+# Non-secret ImageKit public key used by Worker /api/admin/upload-auth for direct app uploads.
+# Set your public_... key via wrangler.toml [vars] or `npx wrangler secret put IMAGEKIT_PUBLIC_KEY` before deploying.
+# IMAGEKIT_PUBLIC_KEY = "public_your_key_here"
