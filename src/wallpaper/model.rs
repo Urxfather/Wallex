@@ -717,6 +717,8 @@ pub struct AppSettings {
     pub window_control_style: WindowControlStyle,
     #[serde(default = "default_cache_limit_mb")]
     pub cache_limit_mb: u32,
+    #[serde(default)]
+    pub live_wallpaper: crate::wallpaper::LiveWallpaperSettings,
 }
 
 impl AppSettings {
@@ -733,6 +735,7 @@ impl AppSettings {
             sync_dark_and_light_uri: true,
             window_control_style: WindowControlStyle::Default,
             cache_limit_mb: DEFAULT_CACHE_LIMIT_MB,
+            live_wallpaper: crate::wallpaper::LiveWallpaperSettings::default(),
         }
     }
 }

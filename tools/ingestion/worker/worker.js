@@ -904,6 +904,126 @@ async function handleAdminUpload(request, env) {
   }
 }
 
+async function handleAdminCreateLiveWallpaper(request, env) {
+  if (!(await requireAdmin(request, env))) {
+    return jsonResponse({ error: "Unauthorized" }, 401);
+  }
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") {
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
+  }
+  const title = String(body.title || "").trim().slice(0, 240);
+  const videoUrl = String(body.video_url || "").trim().slice(0, 1024);
+  if (!title || !videoUrl) {
+    return jsonResponse({ error: "title and video_url are required" }, 400);
+  }
+  const id = String(body.id || "").trim() || `live-${slugify(title, "video")}-${Date.now()}`;
+  const description = String(body.description || "").trim().slice(0, 1000);
+  const thumbnailUrl = String(body.thumbnail_url || "").trim().slice(0, 1024);
+  const imagekitFileId = String(body.imagekit_file_id || "").trim().slice(0, 128);
+  const imagekitThumbId = String(body.imagekit_thumbnail_id || "").trim().slice(0, 128);
+  const categorySlug = slugify(body.category_slug || "abstract", "abstract").slice(0, 64);
+  const durationSecs = Math.max(0, Number(body.duration_secs || 0) || 0);
+  const width = Math.max(0, Number.parseInt(String(body.width || "0"), 10) || 0);
+  const height = Math.max(0, Number.parseInt(String(body.height || "0"), 10) || 0);
+  const fileSizeBytes = Math.max(0, Number.parseInt(String(body.file_size_bytes || "0"), 10) || 0);
+  const videoFormat = String(body.video_format || "MP4").trim().toUpperCase().slice(0, 16);
+  const hasAudio = body.has_audio ? 1 : 0;
+  const audioAllowed = body.audio_allowed === false ? 0 : 1;
+  const published = body.published === false ? 0 : 1;
+  const createdAt = String(body.created_at || new Date().toISOString());
+
+  await env.DB.prepare(
+    `INSERT INTO live_wallpapers (
+      id, title, description, video_url, thumbnail_url, imagekit_file_id, imagekit_thumbnail_id,
+      category_slug, duration_secs, width, height, file_size_bytes, video_format,
+      has_audio, audio_allowed, published, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      title = excluded.title,
+      description = excluded.description,
+      video_url = excluded.video_url,
+      thumbnail_url = excluded.thumbnail_url,
+      category_slug = excluded.category_slug,
+      audio_allowed = excluded.audio_allowed,
+      published = excluded.published`
+  )
+    .bind(
+      id, title, description, videoUrl, thumbnailUrl, imagekitFileId, imagekitThumbId,
+      categorySlug, durationSecs, width, height, fileSizeBytes, videoFormat,
+      hasAudio, audioAllowed, published, createdAt
+    )
+    .run();
+
+  return jsonResponse(
+    {
+      ok: true,
+      live_wallpaper: {
+        id,
+        title,
+        description,
+        video_url: videoUrl,
+        thumbnail_url: thumbnailUrl,
+        category_slug: categorySlug,
+        duration_secs: durationSecs,
+        width,
+        height,
+        file_size_bytes: fileSizeBytes,
+        video_format: videoFormat,
+        has_audio: Boolean(hasAudio),
+        audio_allowed: Boolean(audioAllowed),
+        published: Boolean(published),
+        created_at: createdAt,
+      },
+    },
+    201
+  );
+}
+
+async function handleAdminUpdateLiveWallpaper(request, env, id) {
+  if (!(await requireAdmin(request, env))) {
+    return jsonResponse({ error: "Unauthorized" }, 401);
+  }
+  const existing = await env.DB.prepare("SELECT * FROM live_wallpapers WHERE id = ? LIMIT 1").bind(id).first();
+  if (!existing) {
+    return jsonResponse({ error: "Live wallpaper not found" }, 404);
+  }
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") {
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
+  }
+  const title = body.title !== undefined ? String(body.title).trim().slice(0, 240) : existing.title;
+  const description = body.description !== undefined ? String(body.description).trim().slice(0, 1000) : existing.description;
+  const categorySlug = body.category_slug !== undefined ? slugify(body.category_slug, "abstract") : existing.category_slug;
+  const published = body.published !== undefined ? (body.published ? 1 : 0) : existing.published;
+  const audioAllowed = body.audio_allowed !== undefined ? (body.audio_allowed ? 1 : 0) : existing.audio_allowed;
+
+  await env.DB.prepare(
+    "UPDATE live_wallpapers SET title = ?, description = ?, category_slug = ?, published = ?, audio_allowed = ? WHERE id = ?"
+  )
+    .bind(title, description, categorySlug, published, audioAllowed, id)
+    .run();
+  return jsonResponse({ ok: true, id, published: Boolean(published), audio_allowed: Boolean(audioAllowed) });
+}
+
+async function handleAdminDeleteLiveWallpaper(request, env, id) {
+  if (!(await requireAdmin(request, env))) {
+    return jsonResponse({ error: "Unauthorized" }, 401);
+  }
+  const existing = await env.DB.prepare(
+    "SELECT id, imagekit_file_id, imagekit_thumbnail_id FROM live_wallpapers WHERE id = ? LIMIT 1"
+  )
+    .bind(id)
+    .first();
+  if (!existing) {
+    return jsonResponse({ error: "Live wallpaper not found" }, 404);
+  }
+  await env.DB.prepare("DELETE FROM live_wallpapers WHERE id = ?").bind(id).run();
+  if (existing.imagekit_file_id) await deleteFromImageKit(env, existing.imagekit_file_id);
+  if (existing.imagekit_thumbnail_id) await deleteFromImageKit(env, existing.imagekit_thumbnail_id);
+  return jsonResponse({ ok: true, deleted: id });
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -956,6 +1076,32 @@ export default {
       }
       if (request.method === "POST" && path === "/api/admin/categories") {
         return handleAdminAddCategory(request, env);
+      }
+      if (request.method === "GET" && path === "/api/live-wallpapers") {
+        const { results } = await env.DB.prepare(
+          "SELECT * FROM live_wallpapers WHERE published = 1 ORDER BY created_at DESC, rowid DESC"
+        ).all();
+        return jsonResponse({ live_wallpapers: results || [] });
+      }
+      if (request.method === "GET" && path === "/api/admin/live-wallpapers") {
+        if (!(await requireAdmin(request, env))) {
+          return jsonResponse({ error: "Unauthorized" }, 401);
+        }
+        const { results } = await env.DB.prepare(
+          "SELECT * FROM live_wallpapers ORDER BY created_at DESC, rowid DESC"
+        ).all();
+        return jsonResponse({ live_wallpapers: results || [] });
+      }
+      if (request.method === "POST" && path === "/api/admin/live-wallpapers") {
+        return handleAdminCreateLiveWallpaper(request, env);
+      }
+      if (request.method === "PATCH" && path.startsWith("/api/admin/live-wallpapers/")) {
+        const id = decodeURIComponent(path.slice("/api/admin/live-wallpapers/".length));
+        return handleAdminUpdateLiveWallpaper(request, env, id);
+      }
+      if (request.method === "DELETE" && path.startsWith("/api/admin/live-wallpapers/")) {
+        const id = decodeURIComponent(path.slice("/api/admin/live-wallpapers/".length));
+        return handleAdminDeleteLiveWallpaper(request, env, id);
       }
       if (request.method === "POST" && path === "/api/admin/upload") {
         return handleAdminUpload(request, env);

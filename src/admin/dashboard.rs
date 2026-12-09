@@ -1,4 +1,5 @@
 use crate::admin::auth::build_admin_auth_gate;
+use crate::admin::live_panel::build_admin_live_wallpapers_panel;
 use crate::backend::{AdminApiService, CloudflareStackBlueprint, DEFAULT_WALLEX_API_URL};
 use crate::services::{
     collect_images_in_folder, create_remote_category, discover_source_categories,
@@ -8,7 +9,9 @@ use crate::services::{
     UploadCollection, UploadEvent, UploadJobSpec, UploadStage, ValidatedLocalImage,
     UPLOAD_CATEGORIES,
 };
+use crate::storage::SqliteStorage;
 use crate::utils::diagnostics::format_bytes;
+use crate::utils::paths::AppPaths;
 use crate::wallpaper::{
     slugify_category_name, validate_category_input, AdminSessionToken, SourceConfig,
     AVAILABLE_CATEGORY_COLORS, AVAILABLE_CATEGORY_ICONS,
@@ -66,6 +69,8 @@ struct UploadPanelState {
 pub struct AdminConsoleWindow {
     pub window: adw::Window,
     admin_api: Arc<dyn AdminApiService>,
+    storage: SqliteStorage,
+    paths: AppPaths,
     session: Rc<RefCell<Option<AdminSessionToken>>>,
     root_stack: gtk4::Stack,
     console_box: gtk4::Box,
@@ -79,6 +84,8 @@ impl AdminConsoleWindow {
     pub fn new(
         parent: Option<&adw::ApplicationWindow>,
         admin_api: Arc<dyn AdminApiService>,
+        storage: SqliteStorage,
+        paths: AppPaths,
         on_catalog_mutated: Rc<dyn Fn()>,
         on_cloud_uploaded: Rc<dyn Fn()>,
     ) -> Self {
@@ -111,6 +118,8 @@ impl AdminConsoleWindow {
         let console = Self {
             window,
             admin_api,
+            storage,
+            paths,
             session: Rc::new(RefCell::new(None)),
             root_stack,
             console_box,
@@ -204,6 +213,7 @@ impl AdminConsoleWindow {
         let sources_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         let processing_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         let wallpapers_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let live_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         let categories_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         let storage_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
 
@@ -212,6 +222,7 @@ impl AdminConsoleWindow {
             (&sources_box, "sources", "Sources", "network-server-symbolic"),
             (&processing_box, "processing", "AI Processing", "system-run-symbolic"),
             (&wallpapers_box, "wallpapers", "Wallpapers", "image-x-generic-symbolic"),
+            (&live_box, "live", "Live Wallpapers", "media-playback-start-symbolic"),
             (&categories_box, "categories", "Categories", "view-grid-symbolic"),
             (&storage_box, "storage", "Storage", "drive-harddisk-symbolic"),
         ] {
@@ -236,6 +247,13 @@ impl AdminConsoleWindow {
         self.populate_sources(&sources_box, &overview_box);
         self.populate_processing(&processing_box, &overview_box);
         self.populate_wallpapers(&wallpapers_box, &overview_box);
+        let live_panel = build_admin_live_wallpapers_panel(
+            self.storage.clone(),
+            self.paths.clone(),
+            self.dynamic_categories.clone(),
+            self.on_catalog_mutated.clone(),
+        );
+        live_box.append(&live_panel);
         self.populate_categories_with_status(&categories_box, &overview_box, None);
         self.populate_storage(&storage_box);
     }

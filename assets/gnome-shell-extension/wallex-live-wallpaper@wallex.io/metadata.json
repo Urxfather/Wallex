@@ -1,0 +1,8 @@
+{
+  "uuid": "wallex-live-wallpaper@wallex.io",
+  "name": "Wallex Live Wallpaper",
+  "description": "Places Wallex live video wallpaper windows behind desktop icons and windows on GNOME Wayland.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "version": 1,
+  "url": "https://github.com/Urxfather/Wallex"
+}

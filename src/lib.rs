@@ -8,6 +8,7 @@ pub mod devices;
 pub mod downloads;
 pub mod favorites;
 pub mod gallery;
+pub mod live;
 pub mod navigation;
 pub mod preview;
 pub mod services;

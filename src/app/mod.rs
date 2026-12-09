@@ -25,7 +25,7 @@ impl WallexApp {
 
         app.connect_activate(move |app| {
             let diag = DiagnosticsLog::new();
-            diag.record("App", "Starting Wallex v1.0.0");
+            diag.record("App", format!("Starting Wallex v{}", env!("CARGO_PKG_VERSION")));
 
             let paths = AppPaths::resolve();
             register_icon_theme(&paths.assets_dir);
@@ -43,6 +43,9 @@ impl WallexApp {
                 if let Err(e) = storage.seed_catalog_from_file(&catalog_path) {
                     diag.record("Catalog", format!("Seed warning: {e}"));
                 }
+            }
+            if let Err(e) = storage.seed_initial_live_test_wallpaper(&paths.data_dir) {
+                diag.record("LiveWallpaper", format!("Initial test seed warning: {e}"));
             }
 
             let local_repo = LocalSqliteRepository::new(storage.clone());
@@ -64,7 +67,14 @@ impl WallexApp {
             if admin_mode {
                 let s = settings_store.get();
                 let _ = apply_theme_preference(s.theme, None);
-                let console = AdminConsoleWindow::new(None, admin_api, Rc::new(|| {}), Rc::new(|| {}));
+                let console = AdminConsoleWindow::new(
+                    None,
+                    admin_api,
+                    storage.clone(),
+                    paths.clone(),
+                    Rc::new(|| {}),
+                    Rc::new(|| {}),
+                );
                 app.add_window(&console.window);
                 console.present();
                 return;

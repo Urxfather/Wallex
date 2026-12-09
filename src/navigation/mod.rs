@@ -2,6 +2,7 @@
 pub enum AppRoute {
     Explore,
     Categories,
+    LiveWallpapers,
     Community,
     MyDevices,
     Favorites,
@@ -10,9 +11,10 @@ pub enum AppRoute {
 }
 
 impl AppRoute {
-    pub const ALL_USER_ROUTES: [AppRoute; 7] = [
+    pub const ALL_USER_ROUTES: [AppRoute; 8] = [
         AppRoute::Explore,
         AppRoute::Categories,
+        AppRoute::LiveWallpapers,
         AppRoute::Community,
         AppRoute::MyDevices,
         AppRoute::Favorites,
@@ -24,6 +26,7 @@ impl AppRoute {
         match self {
             Self::Explore => "explore",
             Self::Categories => "categories",
+            Self::LiveWallpapers => "live",
             Self::Community => "community",
             Self::MyDevices => "devices",
             Self::Favorites => "favorites",
@@ -36,6 +39,7 @@ impl AppRoute {
         match self {
             Self::Explore => "Explore",
             Self::Categories => "Categories",
+            Self::LiveWallpapers => "Live Wallpapers",
             Self::Community => "Community",
             Self::MyDevices => "My Devices",
             Self::Favorites => "Favorites",
@@ -48,6 +52,7 @@ impl AppRoute {
         match self {
             Self::Explore => "wallex-explore-symbolic",
             Self::Categories => "wallex-categories-symbolic",
+            Self::LiveWallpapers => "media-playback-start-symbolic",
             Self::Community => "wallex-community-symbolic",
             Self::MyDevices => "wallex-devices-symbolic",
             Self::Favorites => "wallex-favorites-symbolic",
@@ -60,6 +65,7 @@ impl AppRoute {
         match self {
             Self::Explore => "Curated desktop collection",
             Self::Categories => "Browse by visual theme",
+            Self::LiveWallpapers => "Animated video wallpapers & audio controls",
             Self::Community => "Creator showcases & attributions",
             Self::MyDevices => "Connected displays & wallpaper sync",
             Self::Favorites => "Saved wallpapers",

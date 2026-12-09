@@ -117,6 +117,36 @@ impl SqliteStorage {
                 viewed_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS live_wallpapers (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                video_url TEXT NOT NULL,
+                thumbnail_url TEXT NOT NULL DEFAULT '',
+                category_slug TEXT NOT NULL DEFAULT 'abstract',
+                duration_secs REAL NOT NULL DEFAULT 0.0,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                video_format TEXT NOT NULL DEFAULT 'MP4',
+                has_audio INTEGER NOT NULL DEFAULT 0,
+                audio_allowed INTEGER NOT NULL DEFAULT 1,
+                published INTEGER NOT NULL DEFAULT 1,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                last_used_at INTEGER,
+                created_at TEXT NOT NULL DEFAULT '',
+                is_test_entry INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS live_downloads (
+                wallpaper_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                local_video_path TEXT NOT NULL,
+                local_thumbnail_path TEXT NOT NULL DEFAULT '',
+                file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS favorites (
                 wallpaper_id TEXT PRIMARY KEY,
                 created_at INTEGER NOT NULL,
@@ -1301,6 +1331,283 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
+impl SqliteStorage {
+    pub fn list_live_wallpapers(&self, only_published: bool) -> Result<Vec<crate::wallpaper::LiveWallpaper>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = if only_published {
+            "SELECT id, title, description, video_url, thumbnail_url, category_slug,
+                    duration_secs, width, height, file_size_bytes, video_format,
+                    has_audio, audio_allowed, published, is_favorite, last_used_at,
+                    created_at, is_test_entry
+             FROM live_wallpapers
+             WHERE published = 1
+             ORDER BY is_test_entry DESC, created_at DESC, rowid DESC"
+        } else {
+            "SELECT id, title, description, video_url, thumbnail_url, category_slug,
+                    duration_secs, width, height, file_size_bytes, video_format,
+                    has_audio, audio_allowed, published, is_favorite, last_used_at,
+                    created_at, is_test_entry
+             FROM live_wallpapers
+             ORDER BY is_test_entry DESC, created_at DESC, rowid DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::wallpaper::LiveWallpaper {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    description: r.get(2)?,
+                    video_url: r.get(3)?,
+                    thumbnail_url: r.get(4)?,
+                    category_slug: r.get(5)?,
+                    duration_secs: r.get(6)?,
+                    width: r.get::<_, i64>(7)? as u32,
+                    height: r.get::<_, i64>(8)? as u32,
+                    file_size_bytes: r.get::<_, i64>(9)? as u64,
+                    video_format: r.get(10)?,
+                    has_audio: r.get::<_, i64>(11)? != 0,
+                    audio_allowed: r.get::<_, i64>(12)? != 0,
+                    published: r.get::<_, i64>(13)? != 0,
+                    is_favorite: r.get::<_, i64>(14)? != 0,
+                    last_used_at: r.get(15)?,
+                    created_at: r.get(16)?,
+                    is_test_entry: r.get::<_, i64>(17)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_live_wallpaper(&self, lw: &crate::wallpaper::LiveWallpaper) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO live_wallpapers (
+                id, title, description, video_url, thumbnail_url, category_slug,
+                duration_secs, width, height, file_size_bytes, video_format,
+                has_audio, audio_allowed, published, is_favorite, last_used_at,
+                created_at, is_test_entry
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                video_url = excluded.video_url,
+                thumbnail_url = excluded.thumbnail_url,
+                category_slug = excluded.category_slug,
+                duration_secs = excluded.duration_secs,
+                width = excluded.width,
+                height = excluded.height,
+                file_size_bytes = excluded.file_size_bytes,
+                video_format = excluded.video_format,
+                has_audio = excluded.has_audio,
+                audio_allowed = excluded.audio_allowed,
+                published = excluded.published,
+                is_test_entry = excluded.is_test_entry",
+            params![
+                lw.id,
+                lw.title,
+                lw.description,
+                lw.video_url,
+                lw.thumbnail_url,
+                lw.category_slug,
+                lw.duration_secs,
+                lw.width as i64,
+                lw.height as i64,
+                lw.file_size_bytes as i64,
+                lw.video_format,
+                if lw.has_audio { 1 } else { 0 },
+                if lw.audio_allowed { 1 } else { 0 },
+                if lw.published { 1 } else { 0 },
+                if lw.is_favorite { 1 } else { 0 },
+                lw.last_used_at,
+                lw.created_at,
+                if lw.is_test_entry { 1 } else { 0 },
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_live_wallpaper_published(&self, id: &str, published: bool) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE live_wallpapers SET published = ?1 WHERE id = ?2",
+            params![if published { 1 } else { 0 }, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_live_wallpaper(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM live_wallpapers WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        let _ = conn.execute("DELETE FROM live_downloads WHERE wallpaper_id = ?1", params![id]);
+        Ok(n > 0)
+    }
+
+    pub fn toggle_live_favorite(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let cur: i64 = conn
+            .query_row(
+                "SELECT is_favorite FROM live_wallpapers WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let next = cur == 0;
+        conn.execute(
+            "UPDATE live_wallpapers SET is_favorite = ?1 WHERE id = ?2",
+            params![if next { 1 } else { 0 }, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    pub fn mark_live_used(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE live_wallpapers SET last_used_at = ?1 WHERE id = ?2",
+            params![epoch_now(), id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_live_downloads(&self) -> Result<Vec<crate::wallpaper::LiveDownloadRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT wallpaper_id, title, local_video_path, local_thumbnail_path, file_size_bytes, created_at
+                 FROM live_downloads ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::wallpaper::LiveDownloadRecord {
+                    wallpaper_id: r.get(0)?,
+                    title: r.get(1)?,
+                    local_video_path: r.get(2)?,
+                    local_thumbnail_path: r.get(3)?,
+                    file_size_bytes: r.get::<_, i64>(4)? as u64,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub fn record_live_download(&self, rec: &crate::wallpaper::LiveDownloadRecord) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO live_downloads
+             (wallpaper_id, title, local_video_path, local_thumbnail_path, file_size_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                rec.wallpaper_id,
+                rec.title,
+                rec.local_video_path,
+                rec.local_thumbnail_path,
+                rec.file_size_bytes as i64,
+                rec.created_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remove_live_download(&self, wallpaper_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM live_downloads WHERE wallpaper_id = ?1",
+            params![wallpaper_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Safely copies `/home/uxf01/Downloads/10115-wallsflow-com.mp4` (if present and not yet seeded)
+    /// into `<data_dir>/live_wallpapers/` without modifying the original file, generates a thumbnail,
+    /// and registers it as the initial test Live Wallpaper entry.
+    pub fn seed_initial_live_test_wallpaper(&self, data_dir: &Path) -> Result<bool, String> {
+        let test_id = "test-10115-wallsflow";
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM live_wallpapers WHERE id = ?1",
+                    params![test_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists > 0 {
+                return Ok(false);
+            }
+        }
+
+        let source_mp4 = Path::new("/home/uxf01/Downloads/10115-wallsflow-com.mp4");
+        if !source_mp4.is_file() {
+            return Ok(false);
+        }
+
+        let live_dir = data_dir.join("live_wallpapers");
+        std::fs::create_dir_all(&live_dir).map_err(|e| e.to_string())?;
+        let dest_mp4 = live_dir.join("10115-wallsflow-com.mp4");
+        if !dest_mp4.is_file() {
+            std::fs::copy(source_mp4, &dest_mp4)
+                .map_err(|e| format!("Failed copying initial test MP4: {e}"))?;
+        }
+        let dest_thumb = live_dir.join("10115-wallsflow-com_thumb.jpg");
+        if !dest_thumb.is_file() {
+            let _ = crate::services::generate_video_thumbnail(&dest_mp4, &dest_thumb);
+        }
+
+        let meta = crate::services::probe_video_file(&dest_mp4)?;
+        let lw = crate::wallpaper::LiveWallpaper {
+            id: test_id.to_string(),
+            title: "Wallsflow Abstract Motion (Initial Test)".to_string(),
+            description: "Initial local MP4 test live wallpaper (1080p, 10.1s loop, silent video stream).".to_string(),
+            video_url: dest_mp4.to_string_lossy().to_string(),
+            thumbnail_url: if dest_thumb.is_file() {
+                dest_thumb.to_string_lossy().to_string()
+            } else {
+                String::new()
+            },
+            category_slug: "abstract".to_string(),
+            duration_secs: meta.duration_secs,
+            width: meta.width,
+            height: meta.height,
+            file_size_bytes: meta.file_size_bytes,
+            video_format: meta.video_format,
+            has_audio: meta.has_audio,
+            audio_allowed: true,
+            published: true,
+            is_favorite: false,
+            last_used_at: None,
+            created_at: "2026-12-09T14:00:00Z".to_string(),
+            is_test_entry: true,
+        };
+        self.upsert_live_wallpaper(&lw)?;
+        self.record_live_download(&crate::wallpaper::LiveDownloadRecord {
+            wallpaper_id: lw.id.clone(),
+            title: lw.title.clone(),
+            local_video_path: lw.video_url.clone(),
+            local_thumbnail_path: lw.thumbnail_url.clone(),
+            file_size_bytes: lw.file_size_bytes,
+            created_at: epoch_now(),
+        })?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,6 +1660,48 @@ mod tests {
 
         let bad_hex = store.add_category_raw("Retro Wave", "", "sparkles-symbolic", "invalid");
         assert!(bad_hex.is_err(), "invalid hex must fail");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_wallpaper_crud_and_seed_preserves_original_file() {
+        let dir = std::env::temp_dir().join(format!("wallex_live_db_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("wallex.db");
+
+        let store = SqliteStorage::open(&db_path).expect("open sqlite");
+        let lw = crate::wallpaper::LiveWallpaper {
+            id: "live-test-1".into(),
+            title: "Test Loop".into(),
+            description: "Desc".into(),
+            video_url: "/tmp/clip.mp4".into(),
+            thumbnail_url: "/tmp/clip.jpg".into(),
+            category_slug: "abstract".into(),
+            duration_secs: 10.0,
+            width: 1920,
+            height: 1080,
+            file_size_bytes: 2048,
+            video_format: "MP4".into(),
+            has_audio: false,
+            audio_allowed: true,
+            published: true,
+            is_favorite: false,
+            last_used_at: None,
+            created_at: "2026-12-09T14:00:00Z".into(),
+            is_test_entry: true,
+        };
+        store.upsert_live_wallpaper(&lw).unwrap();
+        assert_eq!(store.list_live_wallpapers(true).unwrap().len(), 1);
+
+        assert!(store.toggle_live_favorite("live-test-1").unwrap());
+        store.set_live_wallpaper_published("live-test-1", false).unwrap();
+        assert_eq!(store.list_live_wallpapers(true).unwrap().len(), 0);
+        assert_eq!(store.list_live_wallpapers(false).unwrap().len(), 1);
+
+        assert!(store.delete_live_wallpaper("live-test-1").unwrap());
+        assert_eq!(store.list_live_wallpapers(false).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

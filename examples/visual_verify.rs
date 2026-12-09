@@ -107,6 +107,8 @@ fn main() -> glib::ExitCode {
             paths.clone(),
             thumbs.clone(),
         ));
+        let adm_storage = storage.clone();
+        let adm_paths = paths.clone();
 
         let win = WallexWindow::new(
             app,
@@ -223,7 +225,14 @@ fn main() -> glib::ExitCode {
                     win_c.window.unmaximize();
                     let st = settings_store.get();
                     let _ = apply_theme_preference(st.theme, None);
-                    let adm = AdminConsoleWindow::new(None, admin_api_verify.clone(), Rc::new(|| {}), Rc::new(|| {}));
+                    let adm = AdminConsoleWindow::new(
+                        None,
+                        admin_api_verify.clone(),
+                        adm_storage.clone(),
+                        adm_paths.clone(),
+                        Rc::new(|| {}),
+                        Rc::new(|| {}),
+                    );
                     adm.present();
                     *admin_ref.borrow_mut() = Some(adm);
                 }

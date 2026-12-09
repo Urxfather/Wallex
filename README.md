@@ -19,6 +19,8 @@ Discover curated and community wallpapers, browse by theme, preview in full reso
 ## 🌟 Highlights
 
 - 🎨 **Adaptive Frosted-Glass Sidebar** — Smoothly samples colors from the wallpaper you hover, scroll past, or preview to tint the sidebar in real time.
+- 🎬 **Live Video Wallpapers (MP4 & WebM)** — Dedicated **Live Wallpapers** gallery with video thumbnails, looping previews, optional original audio (**With Audio** / **Without Audio** silent default, volume & mute), and one-click **Apply** / **Stop & Restore Static** on Fedora GNOME Wayland.
+- ⚡ **Smart Performance Management** — Hardware-accelerated decoding where supported (NVIDIA NVDEC / GStreamer) with automatic software fallback, plus auto-pause on fullscreen apps, screen lock, sleep, and optional battery mode.
 - 🖼️ **Explore & Full-Resolution Preview** — Browse Curated, Community, and local My Media wallpapers in an adaptive or 16:10 grid, and inspect full-resolution artwork with keyboard navigation (`←` / `→` / `Esc`).
 - 🗂️ **Theme Categories** — Jump straight into collections like *Abstract*, *Anime*, *Linux*, *Architecture*, *Minimal*, *Nature*, *Space*, and more.
 - 🔍 **Instant Search & Filtering** — Filter by source, category, tags, or search terms from the floating bottom dock.
@@ -32,6 +34,12 @@ Discover curated and community wallpapers, browse by theme, preview in full reso
 
 ### 🏠 Explore Dashboard
 ![Wallex Explore Dashboard](docs/screenshots/explore.png)
+
+### 🎬 Live Wallpapers & Audio Controls
+![Wallex Live Wallpapers](docs/screenshots/live-wallpapers.png)
+
+### ▶️ Live Video Preview
+![Wallex Live Video Preview](docs/screenshots/live-preview.png)
 
 ### 🗂️ Category Browsing
 ![Wallex Categories](docs/screenshots/categories.png)

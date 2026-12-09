@@ -10,11 +10,12 @@ use crate::devices::DevicesDashboard;
 use crate::downloads::DownloadsDashboard;
 use crate::favorites::FavoritesDashboard;
 use crate::gallery::ExploreDashboard;
+use crate::live::LiveWallpapersDashboard;
 use crate::navigation::AppRoute;
 use crate::preview::PreviewDashboard;
 use crate::services::{
-    DesktopWallpaperService, DownloadManager, ImageLoaderService, PaletteService,
-    SidebarTintController, ThumbnailCache,
+    DesktopWallpaperService, DownloadManager, ImageLoaderService, LivePlaybackManager,
+    PaletteService, SidebarTintController, ThumbnailCache,
 };
 use crate::settings::SettingsDashboard;
 use crate::storage::{SettingsStore, SqliteStorage};
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 struct CachedRouteCounts {
     explore: usize,
     categories: usize,
+    live: usize,
     community: usize,
     my_media: usize,
     favorites: usize,
@@ -59,6 +61,7 @@ pub struct WallexWindow {
     outer_stack: gtk4::Stack,
     explore: ExploreDashboard,
     categories: CategoriesDashboard,
+    live_dash: LiveWallpapersDashboard,
     community: CommunityDashboard,
     devices: DevicesDashboard,
     favorites: FavoritesDashboard,
@@ -74,6 +77,7 @@ pub struct WallexWindow {
     thumbs: ThumbnailCache,
     palette_svc: PaletteService,
     desktop_svc: DesktopWallpaperService,
+    live_mgr: LivePlaybackManager,
     download_mgr: DownloadManager,
     diag: DiagnosticsLog,
     active_route: Rc<RefCell<AppRoute>>,
@@ -378,6 +382,20 @@ impl WallexWindow {
             }),
         );
 
+        let live_mgr = LivePlaybackManager::new(paths.clone(), desktop_svc.clone(), diag.clone());
+        let w_live_toast = win_cell.clone();
+        let live_dash = LiveWallpapersDashboard::new(
+            storage.clone(),
+            settings_store.clone(),
+            live_mgr.clone(),
+            paths.clone(),
+            Rc::new(move |msg| {
+                if let Some(w) = w_live_toast.borrow().as_ref() {
+                    w.show_toast(msg);
+                }
+            }),
+        );
+
         // 7. Settings Dashboard
         let w_set_chg = win_cell.clone();
         let w_set_clr = win_cell.clone();
@@ -418,6 +436,7 @@ impl WallexWindow {
 
         content_stack.add_named(&explore.root, Some(AppRoute::Explore.id()));
         content_stack.add_named(&categories.root, Some(AppRoute::Categories.id()));
+        content_stack.add_named(&live_dash.root, Some(AppRoute::LiveWallpapers.id()));
         content_stack.add_named(&community.root, Some(AppRoute::Community.id()));
         content_stack.add_named(&devices.root, Some(AppRoute::MyDevices.id()));
         content_stack.add_named(&favorites.root, Some(AppRoute::Favorites.id()));
@@ -594,6 +613,7 @@ impl WallexWindow {
             outer_stack,
             explore,
             categories,
+            live_dash,
             community,
             devices,
             favorites,
@@ -609,6 +629,7 @@ impl WallexWindow {
             thumbs,
             palette_svc,
             desktop_svc,
+            live_mgr,
             download_mgr,
             diag,
             active_route: Rc::new(RefCell::new(AppRoute::Explore)),
@@ -644,6 +665,7 @@ impl WallexWindow {
         inst.trigger_remote_sync();
         inst.schedule_startup_loading_timers();
         inst.start_connectivity_monitor();
+        inst.start_live_performance_monitor();
         inst.enforce_cache_limit_async(cur_settings.cache_limit_mb);
         inst.refresh_settings_diagnostics_async(0);
 
@@ -775,6 +797,8 @@ impl WallexWindow {
         let console = AdminConsoleWindow::new(
             Some(&self.window),
             self.admin_api.clone(),
+            self.storage.clone(),
+            self.paths.clone(),
             Rc::new(move || w_mut.reload_all_data()),
             Rc::new(move || w_cloud.force_remote_sync()),
         );
@@ -837,6 +861,11 @@ impl WallexWindow {
             let mut counts = self.cached_counts.borrow_mut();
             counts.explore = explore_items.len();
             counts.categories = cats.len();
+            counts.live = self
+                .storage
+                .list_live_wallpapers(true)
+                .map(|v| v.len())
+                .unwrap_or(0);
             counts.community = comm.len();
             counts.my_media = my_media.len();
             counts.favorites = favs.len();
@@ -849,6 +878,8 @@ impl WallexWindow {
         }
 
         self.explore.set_catalog(explore_items, &cats);
+        self.live_dash.set_categories(&cats);
+        self.live_dash.reload();
         self.categories.set_categories(cats);
         self.community.set_items(comm, my_media);
         self.favorites.set_favorites(favs);
@@ -993,6 +1024,41 @@ impl WallexWindow {
         });
     }
 
+    fn start_live_performance_monitor(&self) {
+        let w = self.clone();
+        glib::timeout_add_local(Duration::from_secs(3), move || {
+            let lw_settings = w.settings_store.get().live_wallpaper;
+            let Some(active_id) = lw_settings.active_live_wallpaper_id.clone() else {
+                return glib::ControlFlow::Continue;
+            };
+            let mgr = w.live_mgr.clone();
+            let storage = w.storage.clone();
+            let (tx, rx) = async_channel::bounded::<Option<String>>(1);
+            std::thread::spawn(move || {
+                let reason = mgr.evaluate_auto_pause(&lw_settings).map(str::to_string);
+                if let Ok(list) = storage.list_live_wallpapers(false) {
+                    if let Some(lw) = list.into_iter().find(|x| x.id == active_id) {
+                        mgr.write_ctl_state(
+                            &lw_settings,
+                            lw.has_audio,
+                            lw.audio_allowed,
+                            reason.is_some(),
+                            false,
+                        );
+                    }
+                }
+                let _ = tx.send_blocking(reason);
+            });
+            let ld = w.live_dash.clone();
+            glib::spawn_future_local(async move {
+                if rx.recv().await.is_ok() {
+                    ld.refresh_status_badge();
+                }
+            });
+            glib::ControlFlow::Continue
+        });
+    }
+
     fn force_remote_sync(&self) {
         if let Some(rx) = self.repo.trigger_remote_refresh(true) {
             let w = self.clone();
@@ -1022,6 +1088,13 @@ impl WallexWindow {
                     route.icon_name(),
                     route.label(),
                     &format!("{} themes", counts.categories),
+                );
+            }
+            AppRoute::LiveWallpapers => {
+                self.top_bar.set_header(
+                    route.icon_name(),
+                    route.label(),
+                    &format!("{} live", counts.live),
                 );
             }
             AppRoute::Community => {
@@ -1087,6 +1160,7 @@ impl WallexWindow {
         }
 
         match route {
+            AppRoute::LiveWallpapers => self.live_dash.reload(),
             AppRoute::MyDevices => self.refresh_devices_async(gen),
             AppRoute::Downloads => self.refresh_downloads(),
             AppRoute::Settings => self.refresh_settings_diagnostics_async(gen),
@@ -1153,6 +1227,14 @@ impl WallexWindow {
     }
 
     fn apply_path(&self, path: &std::path::Path, title: &str) {
+        if self.settings_store.get().live_wallpaper.active_live_wallpaper_id.is_some() {
+            self.live_mgr.kill_existing_renderer();
+            let _ = self.settings_store.update(Box::new(|s: &mut AppSettings| {
+                s.live_wallpaper.active_live_wallpaper_id = None;
+                s.live_wallpaper.previous_static_wallpaper_uri = None;
+            }));
+            self.live_dash.refresh_status_badge();
+        }
         let gen = self.apply_gen.get().wrapping_add(1);
         self.apply_gen.set(gen);
 

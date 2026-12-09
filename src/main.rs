@@ -1,5 +1,30 @@
 fn main() -> gtk4::glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(cfg) = wallex::live::renderer::parse_renderer_args(&args) {
+        return wallex::live::renderer::run_live_renderer(cfg);
+    }
+    if args.iter().any(|a| a == "--restore-live") {
+        let paths = wallex::utils::paths::AppPaths::resolve();
+        let settings_store = wallex::storage::SettingsStore::load_or_create(
+            paths.settings_path.clone(),
+            paths.default_downloads_dir.display().to_string(),
+        );
+        let lw_settings = settings_store.get().live_wallpaper;
+        if let Some(active_id) = lw_settings.active_live_wallpaper_id.clone() {
+            if let Ok(storage) = wallex::storage::SqliteStorage::open(&paths.db_path) {
+                if let Ok(list) = storage.list_live_wallpapers(false) {
+                    if let Some(lw) = list.into_iter().find(|x| x.id == active_id) {
+                        let diag = wallex::utils::diagnostics::DiagnosticsLog::new();
+                        let desktop_svc = wallex::services::DesktopWallpaperService::new(diag.clone());
+                        let mgr = wallex::services::LivePlaybackManager::new(paths, desktop_svc, diag);
+                        let mut s_mut = lw_settings;
+                        let _ = mgr.apply_live_wallpaper(&lw, &mut s_mut);
+                    }
+                }
+            }
+        }
+        return gtk4::glib::ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "Wallex v{} — Native Linux Wallpaper Platform\n\
