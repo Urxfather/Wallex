@@ -66,6 +66,95 @@ impl LivePlaybackQuality {
             Self::PowerSaver => "Power Saver (Low FPS)",
         }
     }
+
+    pub fn waywallen_fps(self) -> &'static str {
+        match self {
+            Self::High => "60",
+            Self::PowerSaver => "24",
+            Self::Auto | Self::Balanced => "30",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LiveEnginePreference {
+    #[default]
+    Auto,
+    Waywallen,
+    LegacyGtk,
+}
+
+impl LiveEnginePreference {
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::Waywallen => 1,
+            Self::LegacyGtk => 2,
+        }
+    }
+
+    pub fn from_index(idx: u32) -> Self {
+        match idx {
+            1 => Self::Waywallen,
+            2 => Self::LegacyGtk,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Waywallen Primary)",
+            Self::Waywallen => "Waywallen Engine",
+            Self::LegacyGtk => "Legacy GTK4 Fallback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WaywallenHwdec {
+    #[default]
+    Auto,
+    Vulkan,
+    Vaapi,
+    None,
+}
+
+impl WaywallenHwdec {
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::Vulkan => 1,
+            Self::Vaapi => 2,
+            Self::None => 3,
+        }
+    }
+
+    pub fn from_index(idx: u32) -> Self {
+        match idx {
+            1 => Self::Vulkan,
+            2 => Self::Vaapi,
+            3 => Self::None,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vulkan => "vulkan",
+            Self::Vaapi => "vaapi",
+            Self::None => "none",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Vulkan -> VA-API -> SW)",
+            Self::Vulkan => "Vulkan (with SW Fallback)",
+            Self::Vaapi => "VA-API (with SW Fallback)",
+            Self::None => "Software Decode Only",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +164,10 @@ pub struct LiveWallpaperSettings {
     pub volume: f64,
     pub muted: bool,
     pub playback_quality: LivePlaybackQuality,
+    #[serde(default)]
+    pub engine_preference: LiveEnginePreference,
+    #[serde(default)]
+    pub hwdec_mode: WaywallenHwdec,
     pub pause_on_fullscreen: bool,
     pub pause_on_lock: bool,
     pub pause_on_sleep: bool,
@@ -91,6 +184,8 @@ impl Default for LiveWallpaperSettings {
             volume: 0.75,
             muted: true,
             playback_quality: LivePlaybackQuality::Auto,
+            engine_preference: LiveEnginePreference::Auto,
+            hwdec_mode: WaywallenHwdec::Auto,
             pause_on_fullscreen: true,
             pause_on_lock: true,
             pause_on_sleep: true,

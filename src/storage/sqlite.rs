@@ -493,6 +493,7 @@ impl SqliteStorage {
                     content_hash,
                     ingested_at,
                     is_viewed: is_viewed != 0,
+                    thumbnail_url: None,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -627,6 +628,7 @@ impl SqliteStorage {
                     content_hash: Some(hash),
                     ingested_at: None,
                     is_viewed: false,
+                    thumbnail_url: None,
                 });
             } else {
                 summary.skipped_duplicate += 1;

@@ -672,8 +672,20 @@ fn decode_image(
                 }
             }
             let url = if remote_url.contains("ik.imagekit.io") {
-                format!("{}{}tr=w-640,c-at_max,f-webp,q-82", remote_url, if remote_url.contains('?') { "&" } else { "?" })
-            } else { remote_url.to_string() };
+                if remote_url.contains("?tr=") && remote_url.find('?').map(|q| remote_url[q + 1..].contains("?tr=")).unwrap_or(false) {
+                    remote_url.replace("?tr=", "&tr=")
+                } else if remote_url.contains("tr=") {
+                    remote_url.to_string()
+                } else {
+                    format!(
+                        "{}{}tr=w-640,c-at_max,f-webp,q-82",
+                        remote_url,
+                        if remote_url.contains('?') { "&" } else { "?" }
+                    )
+                }
+            } else {
+                remote_url.to_string()
+            };
             let bytes = match fetch_remote_image(&url) {
                 Ok(b) => b,
                 Err(_) if remote_url.contains("ik.imagekit.io") => {

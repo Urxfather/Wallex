@@ -468,7 +468,7 @@ impl WallexGalleryGrid {
                         let is_sel = sel.as_deref() == Some(wallpaper_id);
                         tile.bind(
                             wp.clone(),
-                            paths.wallpaper_file(&wp.filename),
+                            paths.wallpaper_file(wp.thumbnail_source()),
                             loader,
                             is_sel,
                             rm,
@@ -707,7 +707,7 @@ impl WallexGalleryGrid {
             let is_sel = selected_id.as_deref() == Some(wp.id.as_str());
             tile.bind(
                 wp.clone(),
-                paths.wallpaper_file(&wp.filename),
+                paths.wallpaper_file(wp.thumbnail_source()),
                 &loader,
                 is_sel,
                 reduced_motion,

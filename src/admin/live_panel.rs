@@ -1,4 +1,10 @@
-use crate::services::{generate_video_thumbnail, probe_video_file, VideoMetadata};
+use crate::backend::cloudflare_catalog::DEFAULT_WALLEX_API_URL;
+use crate::live::attach_live_thumbnail;
+use crate::services::{
+    delete_remote_live_wallpaper, generate_video_thumbnail, probe_video_file,
+    update_remote_live_wallpaper, upload_live_wallpaper_to_cloud, validate_and_normalize_thumbnail,
+    DesktopKeyring, LiveCloudUploadRequest, VideoMetadata,
+};
 use crate::storage::SqliteStorage;
 use crate::utils::crypto::sha256_hex;
 use crate::utils::diagnostics::format_bytes;
@@ -44,6 +50,9 @@ pub fn build_admin_live_wallpapers_panel(
     pick_video_btn.add_css_class("pill-accent");
     let pick_thumb_btn = gtk4::Button::with_label("Custom Thumbnail (Optional)...");
     pick_thumb_btn.add_css_class("pill-btn");
+    let clear_thumb_btn = gtk4::Button::with_label("Use Auto Thumb");
+    clear_thumb_btn.add_css_class("pill-btn");
+    clear_thumb_btn.set_visible(false);
     let preview_btn = gtk4::Button::with_label("Preview Video");
     preview_btn.add_css_class("pill-btn");
     preview_btn.set_sensitive(false);
@@ -53,9 +62,30 @@ pub fn build_admin_live_wallpapers_panel(
     selected_lbl.add_css_class("caption");
     picker_row.append(&pick_video_btn);
     picker_row.append(&pick_thumb_btn);
+    picker_row.append(&clear_thumb_btn);
     picker_row.append(&preview_btn);
     picker_row.append(&selected_lbl);
     form_card.append(&picker_row);
+
+    let thumb_preview_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(12)
+        .build();
+    let thumb_preview = gtk4::Picture::new();
+    thumb_preview.set_size_request(160, 90);
+    thumb_preview.set_content_fit(gtk4::ContentFit::Cover);
+    thumb_preview.set_overflow(gtk4::Overflow::Hidden);
+    thumb_preview.add_css_class("category-card");
+    let thumb_info_lbl = gtk4::Label::new(Some(
+        "Thumbnail Preview: Auto-generated non-black frame appears here once a video is chosen.",
+    ));
+    thumb_info_lbl.set_xalign(0.0);
+    thumb_info_lbl.set_hexpand(true);
+    thumb_info_lbl.set_wrap(true);
+    thumb_info_lbl.add_css_class("caption");
+    thumb_preview_row.append(&thumb_preview);
+    thumb_preview_row.append(&thumb_info_lbl);
+    form_card.append(&thumb_preview_row);
 
     let title_entry = gtk4::Entry::builder()
         .placeholder_text("Live Wallpaper Title")
@@ -79,11 +109,14 @@ pub fn build_admin_live_wallpapers_panel(
     audio_allowed_chk.set_active(true);
     let publish_now_chk = gtk4::CheckButton::with_label("Publish Immediately");
     publish_now_chk.set_active(true);
+    let upload_cloud_chk = gtk4::CheckButton::with_label("Upload to Online Catalog (Cloudflare)");
+    upload_cloud_chk.set_active(true);
 
     meta_row.append(&gtk4::Label::new(Some("Category:")));
     meta_row.append(&category_dd);
     meta_row.append(&audio_allowed_chk);
     meta_row.append(&publish_now_chk);
+    meta_row.append(&upload_cloud_chk);
 
     form_card.append(&title_entry);
     form_card.append(&desc_entry);
@@ -131,6 +164,7 @@ pub fn build_admin_live_wallpapers_panel(
         let cats_c = dynamic_categories.clone();
         let on_mut_c = on_mutated.clone();
         let hdr_c = list_hdr.clone();
+        let paths_c = paths.clone();
         Rc::new(move || {
             while let Some(c) = list_c.first_child() {
                 list_c.remove(&c);
@@ -147,10 +181,7 @@ pub fn build_admin_live_wallpapers_panel(
                 let pic = gtk4::Picture::new();
                 pic.set_size_request(96, 54);
                 pic.set_content_fit(gtk4::ContentFit::Cover);
-                let tp = PathBuf::from(&lw.thumbnail_url);
-                if tp.is_file() {
-                    pic.set_file(Some(&gio::File::for_path(&tp)));
-                }
+                attach_live_thumbnail(&pic, &lw, &paths_c, Some(&storage_c));
                 row.append(&pic);
 
                 let info = gtk4::Box::builder()
@@ -214,13 +245,33 @@ pub fn build_admin_live_wallpapers_panel(
                 // Toggle publish
                 {
                     let st_p = storage_c.clone();
-                    let id_p = lw.id.clone();
+                    let lw_p = lw.clone();
                     let next_p = !lw.published;
                     let om = on_mut_c.clone();
                     toggle_pub_btn.connect_clicked(move |b| {
-                        if st_p.set_live_wallpaper_published(&id_p, next_p).is_ok() {
+                        if st_p.set_live_wallpaper_published(&lw_p.id, next_p).is_ok() {
                             b.set_label(if next_p { "Unpublish" } else { "Publish" });
                             om();
+                            if let Ok(Some(tok)) = DesktopKeyring.load_admin_token() {
+                                let api_url = DesktopKeyring
+                                    .load_api_url()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| DEFAULT_WALLEX_API_URL.to_string());
+                                let lw_r = lw_p.clone();
+                                std::thread::spawn(move || {
+                                    let _ = update_remote_live_wallpaper(
+                                        &api_url,
+                                        &tok,
+                                        &lw_r.id,
+                                        &lw_r.title,
+                                        &lw_r.description,
+                                        &lw_r.category_slug,
+                                        lw_r.audio_allowed,
+                                        next_p,
+                                    );
+                                });
+                            }
                         }
                     });
                 }
@@ -289,6 +340,26 @@ pub fn build_admin_live_wallpapers_panel(
                             updated.audio_allowed = a_chk.is_active();
                             updated.published = p_chk.is_active();
                             if st2.upsert_live_wallpaper(&updated).is_ok() {
+                                if let Ok(Some(tok)) = DesktopKeyring.load_admin_token() {
+                                    let api_url = DesktopKeyring
+                                        .load_api_url()
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_else(|| DEFAULT_WALLEX_API_URL.to_string());
+                                    let up_r = updated.clone();
+                                    std::thread::spawn(move || {
+                                        let _ = update_remote_live_wallpaper(
+                                            &api_url,
+                                            &tok,
+                                            &up_r.id,
+                                            &up_r.title,
+                                            &up_r.description,
+                                            &up_r.category_slug,
+                                            up_r.audio_allowed,
+                                            up_r.published,
+                                        );
+                                    });
+                                }
                                 om2();
                                 dlg2.close();
                             }
@@ -308,6 +379,17 @@ pub fn build_admin_live_wallpapers_panel(
                         if st_d.delete_live_wallpaper(&id_d).is_ok() {
                             list_d.remove(&row_c);
                             om();
+                            if let Ok(Some(tok)) = DesktopKeyring.load_admin_token() {
+                                let api_url = DesktopKeyring
+                                    .load_api_url()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| DEFAULT_WALLEX_API_URL.to_string());
+                                let del_id = id_d.clone();
+                                std::thread::spawn(move || {
+                                    let _ = delete_remote_live_wallpaper(&api_url, &tok, &del_id);
+                                });
+                            }
                         }
                     });
                 }
@@ -317,14 +399,17 @@ pub fn build_admin_live_wallpapers_panel(
 
     rebuild_list();
 
-    // Pick Video
+    // Pick Video (async probe + automatic non-black thumbnail preview)
     {
         let sv = staged_video.clone();
+        let st_t = staged_thumb.clone();
         let sl = selected_lbl.clone();
         let st_lbl = status_lbl.clone();
         let sb = save_btn.clone();
         let pb = preview_btn.clone();
         let te = title_entry.clone();
+        let tp_pic = thumb_preview.clone();
+        let ti_lbl = thumb_info_lbl.clone();
         pick_video_btn.connect_clicked(move |btn| {
             let dlg = gtk4::FileDialog::builder()
                 .title("Select Live Wallpaper Video (MP4 / WebM)")
@@ -340,69 +425,189 @@ pub fn build_admin_live_wallpapers_panel(
 
             let win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
             let sv_i = sv.clone();
+            let st_t_i = st_t.clone();
             let sl_i = sl.clone();
             let st_i = st_lbl.clone();
             let sb_i = sb.clone();
             let pb_i = pb.clone();
             let te_i = te.clone();
+            let tp_i = tp_pic.clone();
+            let ti_i = ti_lbl.clone();
             dlg.open(win.as_ref(), gio::Cancellable::NONE, move |res| {
                 let Ok(file) = res else { return };
                 let Some(path) = file.path() else { return };
-                match probe_video_file(&path) {
-                    Ok(meta) => {
-                        let fname = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Live Wallpaper")
-                            .replace(['_', '-'], " ");
-                        if te_i.text().trim().is_empty() {
-                            te_i.set_text(&fname);
-                        }
-                        sl_i.set_text(&format!(
-                            "{} ({}×{}, {:.1}s, {}, {})",
-                            path.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
-                            meta.width,
-                            meta.height,
-                            meta.duration_secs,
-                            format_bytes(meta.file_size_bytes),
-                            if meta.has_audio { "Has Audio" } else { "Silent" }
+                st_i.set_text("Inspecting video & extracting preview thumbnail...");
+                sb_i.set_sensitive(false);
+                pb_i.set_sensitive(false);
+
+                let (tx, rx) = async_channel::bounded::<(Result<VideoMetadata, String>, Option<PathBuf>, Option<String>)>(1);
+                let p_bg = path.clone();
+                let custom_selected = st_t_i.borrow().is_some();
+                std::thread::spawn(move || {
+                    let meta_res = probe_video_file(&p_bg);
+                    let (preview_p, thumb_err) = if meta_res.is_ok() && !custom_selected {
+                        let tmp = std::env::temp_dir().join(format!(
+                            "wallex_admin_vpreview_{}.jpg",
+                            std::process::id()
                         ));
-                        st_i.set_text("Video validated. Ready to preview or save.");
-                        *sv_i.borrow_mut() = Some((path, meta));
-                        sb_i.set_sensitive(true);
-                        pb_i.set_sensitive(true);
+                        match generate_video_thumbnail(&p_bg, &tmp) {
+                            Ok(()) => (Some(tmp), None),
+                            Err(e) => (None, Some(e)),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let _ = tx.send_blocking((meta_res, preview_p, thumb_err));
+                });
+
+                let sv_ui = sv_i.clone();
+                let sl_ui = sl_i.clone();
+                let st_ui = st_i.clone();
+                let sb_ui = sb_i.clone();
+                let pb_ui = pb_i.clone();
+                let te_ui = te_i.clone();
+                let tp_ui = tp_i.clone();
+                let ti_ui = ti_i.clone();
+                glib::spawn_future_local(async move {
+                    let Ok((meta_res, preview_p, thumb_err)) = rx.recv().await else {
+                        return;
+                    };
+                    match meta_res {
+                        Ok(meta) => {
+                            let fname = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Live Wallpaper")
+                                .replace(['_', '-'], " ");
+                            if te_ui.text().trim().is_empty() {
+                                te_ui.set_text(&fname);
+                            }
+                            sl_ui.set_text(&format!(
+                                "{} ({}×{}, {:.1}s, {}, {})",
+                                path.file_name().and_then(|s| s.to_str()).unwrap_or("video"),
+                                meta.width,
+                                meta.height,
+                                meta.duration_secs,
+                                format_bytes(meta.file_size_bytes),
+                                if meta.has_audio { "Has Audio" } else { "Silent" }
+                            ));
+                            if let Some(pp) = preview_p {
+                                tp_ui.set_file(Some(&gio::File::for_path(&pp)));
+                                ti_ui.set_text("Auto-generated preview thumbnail ready.");
+                                st_ui.set_text("Video and automatic thumbnail ready to save or upload.");
+                            } else if let Some(err) = thumb_err {
+                                tp_ui.set_paintable(Option::<&gtk4::gdk::Paintable>::None);
+                                ti_ui.set_text(&format!("Auto-thumbnail issue: {err}"));
+                                st_ui.set_text(&format!("Auto-thumbnail failed: {err}. Select a custom thumbnail or fix the video."));
+                            } else {
+                                st_ui.set_text("Video validated with your selected custom thumbnail.");
+                            }
+                            *sv_ui.borrow_mut() = Some((path, meta));
+                            sb_ui.set_sensitive(true);
+                            pb_ui.set_sensitive(true);
+                        }
+                        Err(e) => {
+                            st_ui.set_text(&format!("Invalid video: {e}"));
+                            *sv_ui.borrow_mut() = None;
+                            sb_ui.set_sensitive(false);
+                            pb_ui.set_sensitive(false);
+                        }
                     }
-                    Err(e) => {
-                        st_i.set_text(&format!("Invalid video: {e}"));
-                        *sv_i.borrow_mut() = None;
-                        sb_i.set_sensitive(false);
-                        pb_i.set_sensitive(false);
+                });
+            });
+        });
+    }
+
+    // Pick custom thumbnail (validated & previewed immediately)
+    {
+        let st_t = staged_thumb.clone();
+        let st_lbl = status_lbl.clone();
+        let tp_pic = thumb_preview.clone();
+        let ti_lbl = thumb_info_lbl.clone();
+        let clr_btn = clear_thumb_btn.clone();
+        pick_thumb_btn.connect_clicked(move |btn| {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Images (PNG, JPG, WebP)"));
+            for pat in ["*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG", "*.webp", "*.WEBP"] {
+                filter.add_pattern(pat);
+            }
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            let dlg = gtk4::FileDialog::builder()
+                .title("Select Custom Thumbnail Image")
+                .modal(true)
+                .filters(&filters)
+                .default_filter(&filter)
+                .build();
+            let win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let st_t2 = st_t.clone();
+            let st_l2 = st_lbl.clone();
+            let tp2 = tp_pic.clone();
+            let ti2 = ti_lbl.clone();
+            let clr2 = clr_btn.clone();
+            dlg.open(win.as_ref(), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(p) = file.path() {
+                        let tmp_check = std::env::temp_dir().join(format!(
+                            "wallex_admin_custom_preview_{}.jpg",
+                            std::process::id()
+                        ));
+                        match validate_and_normalize_thumbnail(&p, &tmp_check) {
+                            Ok((w, h)) => {
+                                tp2.set_file(Some(&gio::File::for_path(&tmp_check)));
+                                ti2.set_text(&format!(
+                                    "Custom thumbnail ({}×{}): {}",
+                                    w,
+                                    h,
+                                    p.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+                                ));
+                                st_l2.set_text(&format!("Custom thumbnail validated ({}×{}).", w, h));
+                                *st_t2.borrow_mut() = Some(p);
+                                clr2.set_visible(true);
+                            }
+                            Err(e) => {
+                                st_l2.set_text(&format!("Invalid thumbnail image: {e}"));
+                                ti2.set_text(&format!("Invalid thumbnail rejected: {e}"));
+                            }
+                        }
                     }
                 }
             });
         });
     }
 
-    // Pick custom thumbnail
+    // Clear Custom Thumbnail (revert to automatic video frame)
     {
+        let sv = staged_video.clone();
         let st_t = staged_thumb.clone();
         let st_lbl = status_lbl.clone();
-        pick_thumb_btn.connect_clicked(move |btn| {
-            let dlg = gtk4::FileDialog::builder()
-                .title("Select Custom Thumbnail Image")
-                .modal(true)
-                .build();
-            let win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            let st_t2 = st_t.clone();
-            let st_l2 = st_lbl.clone();
-            dlg.open(win.as_ref(), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res {
-                    if let Some(p) = file.path() {
-                        st_l2.set_text(&format!("Custom thumbnail selected: {}", p.display()));
-                        *st_t2.borrow_mut() = Some(p);
+        let tp_pic = thumb_preview.clone();
+        let ti_lbl = thumb_info_lbl.clone();
+        let clr_btn = clear_thumb_btn.clone();
+        clr_btn.connect_clicked(move |btn| {
+            *st_t.borrow_mut() = None;
+            btn.set_visible(false);
+            if let Some((path, _)) = sv.borrow().clone() {
+                let tmp = std::env::temp_dir().join(format!(
+                    "wallex_admin_vpreview_{}.jpg",
+                    std::process::id()
+                ));
+                match generate_video_thumbnail(&path, &tmp) {
+                    Ok(()) => {
+                        tp_pic.set_file(Some(&gio::File::for_path(&tmp)));
+                        ti_lbl.set_text("Reverted to automatic video thumbnail.");
+                        st_lbl.set_text("Using automatic video thumbnail.");
+                    }
+                    Err(e) => {
+                        tp_pic.set_paintable(Option::<&gtk4::gdk::Paintable>::None);
+                        ti_lbl.set_text(&format!("Auto-thumbnail issue: {e}"));
+                        st_lbl.set_text(&format!("Auto-thumbnail failed: {e}"));
                     }
                 }
-            });
+            } else {
+                tp_pic.set_paintable(Option::<&gtk4::gdk::Paintable>::None);
+                ti_lbl.set_text("Thumbnail Preview: Auto-generated non-black frame appears here once a video is chosen.");
+            }
         });
     }
 
@@ -439,7 +644,7 @@ pub fn build_admin_live_wallpapers_panel(
         });
     }
 
-    // Save & Register
+    // Save & Register (with strict non-blank thumbnail verification & optional Cloudflare upload)
     {
         let sv = staged_video.clone();
         let st_t = staged_thumb.clone();
@@ -449,12 +654,17 @@ pub fn build_admin_live_wallpapers_panel(
         let cd = category_dd.clone();
         let ac = audio_allowed_chk.clone();
         let pc = publish_now_chk.clone();
+        let uc = upload_cloud_chk.clone();
         let cats_r = dynamic_categories.clone();
         let storage_r = storage.clone();
         let paths_r = paths.clone();
         let rb = rebuild_list.clone();
         let om = on_mutated.clone();
-        save_btn.connect_clicked(move |_| {
+        let sb = save_btn.clone();
+        let clr_btn = clear_thumb_btn.clone();
+        let tp_pic = thumb_preview.clone();
+        let ti_lbl = thumb_info_lbl.clone();
+        save_btn.connect_clicked(move |btn| {
             let Some((src_video, meta)) = sv.borrow().clone() else {
                 return;
             };
@@ -469,74 +679,208 @@ pub fn build_admin_live_wallpapers_panel(
                 .get(cd.selected() as usize)
                 .map(|(s, _)| s.clone())
                 .unwrap_or_else(|| "abstract".to_string());
+            let custom_thumb = st_t.borrow().clone();
+            let want_cloud = uc.is_active();
+            let audio_allowed = ac.is_active();
+            let published = pc.is_active();
+
+            let cloud_creds = if want_cloud {
+                match DesktopKeyring.load_admin_token() {
+                    Ok(Some(tok)) if !tok.is_empty() => {
+                        let api_url = DesktopKeyring
+                            .load_api_url()
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| DEFAULT_WALLEX_API_URL.to_string());
+                        Some((api_url, tok))
+                    }
+                    Ok(_) => {
+                        st_lbl.set_text("Online upload blocked: save WALLEX_ADMIN_TOKEN in Wallpapers tab Keyring first (or uncheck Upload to Online Catalog).");
+                        return;
+                    }
+                    Err(e) => {
+                        st_lbl.set_text(&format!("Keyring error: {e}"));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            btn.set_sensitive(false);
+            st_lbl.set_text(if want_cloud {
+                "Generating thumbnail & uploading live wallpaper to catalog..."
+            } else {
+                "Generating verified thumbnail & saving live wallpaper..."
+            });
 
             let live_dir = paths_r.data_dir.join("live_wallpapers");
-            let _ = std::fs::create_dir_all(&live_dir);
-            let hash_seed = sha256_hex(
-                format!("{}:{}", src_video.display(), meta.file_size_bytes).as_bytes(),
-            );
-            let id = format!("live-{}", &hash_seed[..12]);
-            let ext = if meta.video_format == "WEBM" {
-                "webm"
-            } else {
-                "mp4"
-            };
-            let dest_video = live_dir.join(format!("{id}.{ext}"));
-            if let Err(e) = std::fs::copy(&src_video, &dest_video) {
-                st_lbl.set_text(&format!("Failed copying video to local library: {e}"));
-                return;
-            }
+            let (tx, rx) = async_channel::bounded::<Result<(LiveWallpaper, bool), String>>(1);
+            std::thread::Builder::new()
+                .name("wallex-live-save".into())
+                .spawn(move || {
+                    let res = (|| -> Result<(LiveWallpaper, bool), String> {
+                        std::fs::create_dir_all(&live_dir)
+                            .map_err(|e| format!("Failed creating live_wallpapers folder: {e}"))?;
+                        let hash_seed = sha256_hex(
+                            format!("{}:{}", src_video.display(), meta.file_size_bytes).as_bytes(),
+                        );
+                        let id = format!("live-{}", &hash_seed[..12]);
+                        let ext = if meta.video_format == "WEBM" { "webm" } else { "mp4" };
+                        let dest_video = live_dir.join(format!("{id}.{ext}"));
+                        if dest_video != src_video {
+                            std::fs::copy(&src_video, &dest_video)
+                                .map_err(|e| format!("Failed copying video to local library: {e}"))?;
+                        }
 
-            let dest_thumb = live_dir.join(format!("{id}_thumb.jpg"));
-            if let Some(custom_t) = st_t.borrow().as_ref() {
-                let _ = std::fs::copy(custom_t, &dest_thumb);
-            } else if let Err(e) = generate_video_thumbnail(&dest_video, &dest_thumb) {
-                st_lbl.set_text(&format!("Warning: thumbnail generation failed ({e})"));
-            }
+                        let dest_thumb = live_dir.join(format!("{id}_thumb.jpg"));
+                        if let Some(ct) = custom_thumb.as_ref() {
+                            validate_and_normalize_thumbnail(ct, &dest_thumb)?;
+                        } else {
+                            generate_video_thumbnail(&dest_video, &dest_thumb)?;
+                        }
+                        if !dest_thumb.is_file()
+                            || std::fs::metadata(&dest_thumb).map(|m| m.len() == 0).unwrap_or(true)
+                        {
+                            return Err("Thumbnail generation produced an empty file; upload aborted.".into());
+                        }
 
-            let lw = LiveWallpaper {
-                id,
-                title: title.clone(),
-                description: desc,
-                video_url: dest_video.to_string_lossy().to_string(),
-                thumbnail_url: if dest_thumb.is_file() {
-                    dest_thumb.to_string_lossy().to_string()
-                } else {
-                    String::new()
-                },
-                category_slug: cat_slug,
-                duration_secs: meta.duration_secs,
-                width: meta.width,
-                height: meta.height,
-                file_size_bytes: meta.file_size_bytes,
-                video_format: meta.video_format,
-                has_audio: meta.has_audio,
-                audio_allowed: ac.is_active(),
-                published: pc.is_active(),
-                is_favorite: false,
-                last_used_at: None,
-                created_at: format!(
-                    "{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                ),
-                is_test_entry: false,
-            };
+                        let created_at = format!(
+                            "{}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0)
+                        );
 
-            match storage_r.upsert_live_wallpaper(&lw) {
-                Ok(()) => {
-                    st_lbl.set_text(&format!("Saved live wallpaper '{title}' cleanly."));
-                    te.set_text("");
-                    de.set_text("");
-                    *sv.borrow_mut() = None;
-                    *st_t.borrow_mut() = None;
-                    rb();
-                    om();
+                        let (final_video_url, final_thumb_url, uploaded_cloud) =
+                            if let Some((api_url, tok)) = cloud_creds {
+                                let up = upload_live_wallpaper_to_cloud(
+                                    &api_url,
+                                    &tok,
+                                    &LiveCloudUploadRequest {
+                                        id: id.clone(),
+                                        title: title.clone(),
+                                        description: desc.clone(),
+                                        local_video_path: dest_video.clone(),
+                                        custom_thumbnail_path: Some(dest_thumb.clone()),
+                                        category_slug: cat_slug.clone(),
+                                        duration_secs: meta.duration_secs,
+                                        width: meta.width,
+                                        height: meta.height,
+                                        file_size_bytes: meta.file_size_bytes,
+                                        video_format: meta.video_format.clone(),
+                                        has_audio: meta.has_audio,
+                                        audio_allowed,
+                                        published,
+                                        created_at: created_at.clone(),
+                                    },
+                                )?;
+                                (up.video_url, up.thumbnail_url, true)
+                            } else {
+                                (
+                                    dest_video.to_string_lossy().to_string(),
+                                    dest_thumb.to_string_lossy().to_string(),
+                                    false,
+                                )
+                            };
+
+                        let lw = LiveWallpaper {
+                            id,
+                            title,
+                            description: desc,
+                            video_url: final_video_url,
+                            thumbnail_url: final_thumb_url,
+                            category_slug: cat_slug,
+                            duration_secs: meta.duration_secs,
+                            width: meta.width,
+                            height: meta.height,
+                            file_size_bytes: meta.file_size_bytes,
+                            video_format: meta.video_format,
+                            has_audio: meta.has_audio,
+                            audio_allowed,
+                            published,
+                            is_favorite: false,
+                            last_used_at: None,
+                            created_at,
+                            is_test_entry: false,
+                        };
+                        Ok((lw, uploaded_cloud))
+                    })();
+                    let _ = tx.send_blocking(res);
+                })
+                .ok();
+
+            let sv_u = sv.clone();
+            let st_t_u = st_t.clone();
+            let st_l_u = st_lbl.clone();
+            let te_u = te.clone();
+            let de_u = de.clone();
+            let storage_u = storage_r.clone();
+            let rb_u = rb.clone();
+            let om_u = om.clone();
+            let sb_u = sb.clone();
+            let clr_u = clr_btn.clone();
+            let tp_u = tp_pic.clone();
+            let ti_u = ti_lbl.clone();
+            let live_dir_ui = paths_r.data_dir.join("live_wallpapers");
+            glib::spawn_future_local(async move {
+                let Ok(res) = rx.recv().await else {
+                    sb_u.set_sensitive(true);
+                    return;
+                };
+                match res {
+                    Ok((lw, uploaded_cloud)) => {
+                        match storage_u.upsert_live_wallpaper(&lw) {
+                            Ok(()) => {
+                                let title_done = lw.title.clone();
+                                let local_dir_video = live_dir_ui
+                                    .join(format!(
+                                        "{}.{}",
+                                        lw.id,
+                                        if lw.video_format == "WEBM" { "webm" } else { "mp4" }
+                                    ));
+                                let local_dir_thumb = live_dir_ui
+                                    .join(format!("{}_thumb.jpg", lw.id));
+                                let _ = storage_u.record_live_download(&crate::wallpaper::LiveDownloadRecord {
+                                    wallpaper_id: lw.id.clone(),
+                                    title: lw.title.clone(),
+                                    local_video_path: local_dir_video.to_string_lossy().to_string(),
+                                    local_thumbnail_path: local_dir_thumb.to_string_lossy().to_string(),
+                                    file_size_bytes: lw.file_size_bytes,
+                                    created_at: std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(0),
+                                });
+                                st_l_u.set_text(&if uploaded_cloud {
+                                    format!("Uploaded '{title_done}' to Wallex cloud catalog & local library.")
+                                } else {
+                                    format!("Saved live wallpaper '{title_done}' to local library cleanly.")
+                                });
+                                te_u.set_text("");
+                                de_u.set_text("");
+                                *sv_u.borrow_mut() = None;
+                                *st_t_u.borrow_mut() = None;
+                                clr_u.set_visible(false);
+                                tp_u.set_paintable(Option::<&gtk4::gdk::Paintable>::None);
+                                ti_u.set_text("Thumbnail Preview: Auto-generated non-black frame appears here once a video is chosen.");
+                                sb_u.set_sensitive(false);
+                                rb_u();
+                                om_u();
+                            }
+                            Err(e) => {
+                                sb_u.set_sensitive(true);
+                                st_l_u.set_text(&format!("Database error: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        sb_u.set_sensitive(true);
+                        st_l_u.set_text(&format!("Error (not saved): {e}"));
+                    }
                 }
-                Err(e) => st_lbl.set_text(&format!("Database error: {e}")),
-            }
+            });
         });
     }
 

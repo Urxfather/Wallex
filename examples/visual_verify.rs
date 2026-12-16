@@ -95,6 +95,7 @@ fn main() -> glib::ExitCode {
         );
         let storage = SqliteStorage::open(&temp_root.join("wallex.db")).unwrap();
         storage.seed_catalog_from_file(&paths.catalog_file()).unwrap();
+        let _ = storage.seed_initial_live_test_wallpaper(&temp_root);
 
         let repo = Arc::new(LocalSqliteRepository::new(storage.clone()));
         let thumbs = ThumbnailCache::new(temp_root.join("thumbs"));
@@ -223,6 +224,14 @@ fn main() -> glib::ExitCode {
                 18 => {
                     capture_window_png(&win_c.window, &out.join("15_maximized.png"));
                     win_c.window.unmaximize();
+                    win_c.window.set_default_size(1260, 800);
+                    win_c.navigate_to(AppRoute::LiveWallpapers);
+                }
+                19 | 20 => {
+                    // Allow async telemetry probe and remote live thumbnails to settle
+                }
+                21 => {
+                    capture_window_png(&win_c.window, &out.join("16_live_wallpapers.png"));
                     let st = settings_store.get();
                     let _ = apply_theme_preference(st.theme, None);
                     let adm = AdminConsoleWindow::new(
@@ -236,7 +245,7 @@ fn main() -> glib::ExitCode {
                     adm.present();
                     *admin_ref.borrow_mut() = Some(adm);
                 }
-                19 => {
+                22 => {
                     if let Some(adm) = admin_ref.borrow().as_ref() {
                         capture_window_png(&adm.window, &out.join("10_admin_auth.png"));
                     }

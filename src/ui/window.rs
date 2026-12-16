@@ -30,6 +30,7 @@ use crate::wallpaper::{
 };
 use adw::prelude::*;
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -384,6 +385,7 @@ impl WallexWindow {
 
         let live_mgr = LivePlaybackManager::new(paths.clone(), desktop_svc.clone(), diag.clone());
         let w_live_toast = win_cell.clone();
+        let w_live_count = win_cell.clone();
         let live_dash = LiveWallpapersDashboard::new(
             storage.clone(),
             settings_store.clone(),
@@ -395,6 +397,17 @@ impl WallexWindow {
                 }
             }),
         );
+        live_dash.set_on_count_changed(Rc::new(move |count| {
+            if let Some(w) = w_live_count.borrow().as_ref() {
+                w.cached_counts.borrow_mut().live = count;
+                if w.route_initialized.get()
+                    && *w.active_route.borrow() == AppRoute::LiveWallpapers
+                    && w.content_stack.visible_child_name().as_deref() != Some("preview")
+                {
+                    w.update_top_bar_header_for(AppRoute::LiveWallpapers);
+                }
+            }
+        }));
 
         // 7. Settings Dashboard
         let w_set_chg = win_cell.clone();
@@ -665,6 +678,7 @@ impl WallexWindow {
         inst.trigger_remote_sync();
         inst.schedule_startup_loading_timers();
         inst.start_connectivity_monitor();
+        inst.reconcile_live_startup_async();
         inst.start_live_performance_monitor();
         inst.enforce_cache_limit_async(cur_settings.cache_limit_mb);
         inst.refresh_settings_diagnostics_async(0);
@@ -799,7 +813,10 @@ impl WallexWindow {
             self.admin_api.clone(),
             self.storage.clone(),
             self.paths.clone(),
-            Rc::new(move || w_mut.reload_all_data()),
+            Rc::new(move || {
+                w_mut.live_dash.refresh_remote();
+                w_mut.reload_all_data();
+            }),
             Rc::new(move || w_cloud.force_remote_sync()),
         );
         let slot_clear = self.admin_window.clone();
@@ -862,10 +879,9 @@ impl WallexWindow {
             counts.explore = explore_items.len();
             counts.categories = cats.len();
             counts.live = self
-                .storage
-                .list_live_wallpapers(true)
-                .map(|v| v.len())
-                .unwrap_or(0);
+                .live_dash
+                .item_count()
+                .max(self.storage.list_live_wallpapers(true).map(|v| v.len()).unwrap_or(0));
             counts.community = comm.len();
             counts.my_media = my_media.len();
             counts.favorites = favs.len();
@@ -1024,37 +1040,174 @@ impl WallexWindow {
         });
     }
 
-    fn start_live_performance_monitor(&self) {
+    fn reconcile_live_startup_async(&self) {
         let w = self.clone();
-        glib::timeout_add_local(Duration::from_secs(3), move || {
-            let lw_settings = w.settings_store.get().live_wallpaper;
-            let Some(active_id) = lw_settings.active_live_wallpaper_id.clone() else {
-                return glib::ControlFlow::Continue;
-            };
-            let mgr = w.live_mgr.clone();
-            let storage = w.storage.clone();
-            let (tx, rx) = async_channel::bounded::<Option<String>>(1);
-            std::thread::spawn(move || {
-                let reason = mgr.evaluate_auto_pause(&lw_settings).map(str::to_string);
-                if let Ok(list) = storage.list_live_wallpapers(false) {
-                    if let Some(lw) = list.into_iter().find(|x| x.id == active_id) {
-                        mgr.write_ctl_state(
-                            &lw_settings,
-                            lw.has_audio,
-                            lw.audio_allowed,
-                            reason.is_some(),
-                            false,
-                        );
+        let mgr = self.live_mgr.clone();
+        let storage = self.storage.clone();
+        let ss = self.settings_store.clone();
+        let (tx, rx) = async_channel::bounded::<(bool, Option<String>)>(1);
+        std::thread::spawn(move || {
+            let mut s_mut = ss.get().live_wallpaper;
+            let (modified, notice) = mgr.reconcile_startup_state(&storage, &mut s_mut);
+            if modified {
+                let s_clone = s_mut;
+                let _ = ss.update(Box::new(move |s: &mut AppSettings| {
+                    s.live_wallpaper = s_clone;
+                }));
+            }
+            let _ = tx.send_blocking((modified, notice));
+        });
+        glib::spawn_future_local(async move {
+            if let Ok((modified, notice)) = rx.recv().await {
+                if modified {
+                    w.live_dash.refresh_status_badge();
+                }
+                if let Some(msg) = notice {
+                    w.show_toast(&msg);
+                }
+            }
+        });
+    }
+
+    fn trigger_live_health_check_async(&self) {
+        let w = self.clone();
+        let lw_settings = self.settings_store.get().live_wallpaper;
+        let Some(active_id) = lw_settings.active_live_wallpaper_id.clone() else {
+            return;
+        };
+        let mgr = self.live_mgr.clone();
+        let storage = self.storage.clone();
+        let (tx, rx) = async_channel::bounded::<Option<crate::services::RecoveryOutcome>>(1);
+        let ss_bg = self.settings_store.clone();
+        std::thread::spawn(move || {
+            let mut outcome = None;
+            match mgr.active_backend() {
+                crate::services::LiveEngineBackend::Waywallen => {
+                    let mut s_mut = lw_settings;
+                    let rec = mgr.check_and_recover_if_crashed(&mut s_mut);
+                    if matches!(
+                        rec,
+                        crate::services::RecoveryOutcome::Recovered { .. }
+                            | crate::services::RecoveryOutcome::UnlockRecovered { .. }
+                            | crate::services::RecoveryOutcome::ExhaustedRestoredStatic { .. }
+                    ) {
+                        let s_clone = s_mut;
+                        let _ = ss_bg.update(Box::new(move |s: &mut AppSettings| {
+                            s.live_wallpaper = s_clone;
+                        }));
+                        outcome = Some(rec);
                     }
                 }
-                let _ = tx.send_blocking(reason);
-            });
-            let ld = w.live_dash.clone();
-            glib::spawn_future_local(async move {
-                if rx.recv().await.is_ok() {
-                    ld.refresh_status_badge();
+                crate::services::LiveEngineBackend::LegacyGtk => {
+                    let reason = mgr.evaluate_auto_pause(&lw_settings);
+                    if let Ok(list) = storage.list_live_wallpapers(false) {
+                        if let Some(lw) = list.into_iter().find(|x| x.id == active_id) {
+                            mgr.write_ctl_state(
+                                &lw_settings,
+                                lw.has_audio,
+                                lw.audio_allowed,
+                                reason.is_some(),
+                                false,
+                            );
+                        }
+                    }
                 }
-            });
+            }
+            let _ = tx.send_blocking(outcome);
+        });
+        let ld = w.live_dash.clone();
+        let w2 = w.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(maybe_rec) = rx.recv().await {
+                if let Some(rec) = maybe_rec {
+                    match rec {
+                        crate::services::RecoveryOutcome::Recovered { attempt } => {
+                            w2.show_toast(&format!(
+                                "Live wallpaper renderer recovered (attempt {attempt})."
+                            ));
+                        }
+                        crate::services::RecoveryOutcome::UnlockRecovered { attempt } => {
+                            w2.show_toast(&format!(
+                                "Live wallpaper reattached after unlock (attempt {attempt})."
+                            ));
+                        }
+                        crate::services::RecoveryOutcome::ExhaustedRestoredStatic { .. } => {
+                            w2.show_toast(
+                                "Live renderer failed to recover; restored static desktop wallpaper.",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                ld.refresh_status_badge();
+                ld.refresh_telemetry_async();
+            }
+        });
+    }
+
+    fn start_live_performance_monitor(&self) {
+        let mut dbus_subs: Vec<gio::SignalSubscription> = Vec::new();
+        if let Ok(session_bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+            let mgr_ss = self.live_mgr.clone();
+            let w_ss = self.clone();
+            let sub_ss = session_bus.subscribe_to_signal(
+                Some("org.gnome.ScreenSaver"),
+                Some("org.gnome.ScreenSaver"),
+                Some("ActiveChanged"),
+                Some("/org/gnome/ScreenSaver"),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |sig| {
+                    if let Some(locked) = sig.parameters.child_value(0).get::<bool>() {
+                        mgr_ss.notify_lock_state(locked);
+                        if !locked {
+                            let w_trig = w_ss.clone();
+                            glib::timeout_add_local_once(
+                                Duration::from_millis(400),
+                                move || {
+                                    w_trig.trigger_live_health_check_async();
+                                },
+                            );
+                        }
+                    }
+                },
+            );
+            dbus_subs.push(sub_ss);
+        }
+        if let Ok(sys_bus) = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
+            let mgr_logind = self.live_mgr.clone();
+            let w_logind = self.clone();
+            let sub_logind = sys_bus.subscribe_to_signal(
+                Some("org.freedesktop.login1"),
+                Some("org.freedesktop.DBus.Properties"),
+                Some("PropertiesChanged"),
+                None,
+                Some("org.freedesktop.login1.Session"),
+                gio::DBusSignalFlags::NONE,
+                move |sig| {
+                    let changed = sig.parameters.child_value(1);
+                    let dict = glib::VariantDict::new(Some(&changed));
+                    if let Ok(Some(locked)) = dict.lookup::<bool>("LockedHint") {
+                        mgr_logind.notify_lock_state(locked);
+                        if !locked {
+                            let w_trig = w_logind.clone();
+                            glib::timeout_add_local_once(
+                                Duration::from_millis(400),
+                                move || {
+                                    w_trig.trigger_live_health_check_async();
+                                },
+                            );
+                        }
+                    }
+                },
+            );
+            dbus_subs.push(sub_logind);
+        }
+
+        let w = self.clone();
+        glib::timeout_add_local(Duration::from_secs(2), move || {
+            let _keep_subs = &dbus_subs;
+            w.trigger_live_health_check_async();
             glib::ControlFlow::Continue
         });
     }
@@ -1430,6 +1583,7 @@ impl WallexWindow {
             content_hash: None,
             ingested_at: None,
             is_viewed: false,
+            thumbnail_url: None,
         }
     }
 
@@ -1805,6 +1959,7 @@ mod offline_tests {
             content_hash: None,
             ingested_at: None,
             is_viewed: false,
+            thumbnail_url: None,
         }
     }
 

@@ -195,12 +195,24 @@ impl DesktopWallpaperService {
         Ok(std::fs::canonicalize(&apply_path).unwrap_or(apply_path))
     }
 
-    pub fn apply_wallpaper(
-        &self,
-        image_path: &Path,
-        fit_mode: WallpaperFitMode,
-        sync_dark_and_light: bool,
-    ) -> Result<String, String> {
+    /// Disables live-wallpaper GNOME extensions (`org.waywallen.gnome@waywallen.io` and legacy)
+    /// before applying a static wallpaper so Waywallen's opaque black `LiveWallpaper` fallback actor
+    /// never covers the GNOME desktop background when live playback is inactive.
+    pub fn disable_live_extensions_for_static() {
+        if !Self::has_gnome_background_schema() {
+            return;
+        }
+        for uuid in [
+            crate::services::waywallen_engine::WAYWALLEN_EXTENSION_UUID,
+            crate::services::waywallen_engine::LEGACY_EXTENSION_UUID,
+        ] {
+            let _ = Command::new("gnome-extensions")
+                .args(["disable", uuid])
+                .output();
+        }
+    }
+
+    pub fn validate_local_static_image(image_path: &Path) -> Result<(PathBuf, u32, u32), String> {
         let raw_str = image_path.to_string_lossy();
         if raw_str.starts_with("https://") || raw_str.starts_with("http://") {
             return Err(format!(
@@ -211,8 +223,33 @@ impl DesktopWallpaperService {
         if !image_path.exists() {
             return Err(format!("Wallpaper file not found: {}", image_path.display()));
         }
+        let canonical =
+            std::fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("Cannot read wallpaper file {}: {e}", canonical.display()))?;
+        if meta.len() == 0 {
+            return Err(format!("Wallpaper file is empty: {}", canonical.display()));
+        }
+        let reader = image::ImageReader::open(&canonical)
+            .map_err(|e| format!("Failed opening wallpaper image: {e}"))?
+            .with_guessed_format()
+            .map_err(|e| format!("Failed detecting wallpaper image format: {e}"))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .map_err(|e| format!("Invalid or corrupt wallpaper image: {e}"))?;
+        if w == 0 || h == 0 {
+            return Err("Wallpaper image has zero dimensions".to_string());
+        }
+        Ok((canonical, w, h))
+    }
 
-        let canonical = std::fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
+    pub fn apply_wallpaper(
+        &self,
+        image_path: &Path,
+        fit_mode: WallpaperFitMode,
+        sync_dark_and_light: bool,
+    ) -> Result<String, String> {
+        let (canonical, w, h) = Self::validate_local_static_image(image_path)?;
         let file = gio::File::for_path(&canonical);
         let uri = file.uri();
 
@@ -220,6 +257,8 @@ impl DesktopWallpaperService {
 
         // 1. Primary GNOME / Libadwaita native GIO Settings path
         if Self::has_gnome_background_schema() && (desktop.contains("gnome") || desktop.contains("ubuntu") || desktop.contains("budgie")) {
+            Self::disable_live_extensions_for_static();
+
             let settings = gio::Settings::new("org.gnome.desktop.background");
             settings
                 .set_string("picture-uri", uri.as_str())
@@ -234,9 +273,23 @@ impl DesktopWallpaperService {
                 .map_err(|e| format!("Failed setting picture-options: {e}"))?;
             gio::Settings::sync();
 
+            let applied_uri = settings.string("picture-uri");
+            if applied_uri.as_str() != uri.as_str() {
+                return Err(format!(
+                    "GNOME GSettings did not persist picture-uri (expected {}, got {})",
+                    uri, applied_uri
+                ));
+            }
+
             self.diag.record(
                 "DesktopWallpaper",
-                format!("Applied {} via GIO org.gnome.desktop.background ({})", canonical.display(), fit_mode.gsettings_value()),
+                format!(
+                    "Applied {} ({}x{}) via GIO org.gnome.desktop.background ({})",
+                    canonical.display(),
+                    w,
+                    h,
+                    fit_mode.gsettings_value()
+                ),
             );
             return Ok(format!(
                 "Applied via GNOME native background API ({})",
@@ -285,6 +338,7 @@ impl DesktopWallpaperService {
 
         // 4. Fallback to GNOME GSettings if schema exists even under custom WM
         if Self::has_gnome_background_schema() {
+            Self::disable_live_extensions_for_static();
             let settings = gio::Settings::new("org.gnome.desktop.background");
             settings
                 .set_string("picture-uri", uri.as_str())
@@ -461,5 +515,33 @@ mod tests {
         assert_eq!(short, "ik.imagekit.io/…/fireplace_oRTPIzAaV.gif");
         assert!(!short.contains("updatedAt"));
         assert!(!short.contains("secret123"));
+    }
+
+    #[test]
+    fn test_validate_local_static_image_rejects_empty_or_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("wallex_static_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty_p = dir.join("empty.jpg");
+        std::fs::write(&empty_p, b"").unwrap();
+        let err_empty = DesktopWallpaperService::validate_local_static_image(&empty_p).unwrap_err();
+        assert!(err_empty.contains("empty"));
+
+        let corrupt_p = dir.join("corrupt.jpg");
+        std::fs::write(&corrupt_p, b"not-a-valid-jpeg-header").unwrap();
+        let err_corrupt = DesktopWallpaperService::validate_local_static_image(&corrupt_p).unwrap_err();
+        assert!(err_corrupt.contains("Invalid") || err_corrupt.contains("Failed"));
+
+        let valid_p = dir.join("valid.png");
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(32, 24, |_, _| {
+            image::Rgb([40, 120, 220])
+        }));
+        img.save(&valid_p).unwrap();
+        let (canon, w, h) = DesktopWallpaperService::validate_local_static_image(&valid_p).unwrap();
+        assert!(canon.is_file());
+        assert_eq!((w, h), (32, 24));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,5 @@
 use crate::services::keyring::SecretString;
+use crate::services::video_probe::{generate_video_thumbnail, validate_and_normalize_thumbnail};
 use crate::utils::crypto::{hex_encode, random_hex};
 use crate::utils::diagnostics::trace_log;
 use crate::utils::http::shared_http_agent;
@@ -73,6 +74,48 @@ pub struct UploadJobSpec {
     pub category_slug: String,
     pub tags: Vec<String>,
     pub collection: UploadCollection,
+    pub custom_thumbnail_path: Option<PathBuf>,
+}
+
+/// Generates an EXIF/aspect-ratio-preserving JPEG thumbnail from a static wallpaper image.
+pub fn generate_static_thumbnail(
+    src_path: &Path,
+    out_path: &Path,
+    max_edge: u32,
+) -> Result<(u32, u32), String> {
+    let reader = image::ImageReader::open(src_path)
+        .map_err(|e| format!("Failed opening image for thumbnail generation: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("Failed detecting image format for thumbnail: {e}"))?;
+    let img = reader
+        .decode()
+        .map_err(|e| format!("Failed decoding image for thumbnail generation: {e}"))?;
+    if img.width() == 0 || img.height() == 0 {
+        return Err("Image has zero dimensions; cannot generate thumbnail".into());
+    }
+    let resized = if img.width() > max_edge || img.height() > max_edge {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::CatmullRom)
+    } else {
+        img
+    };
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating thumbnail directory: {e}"))?;
+    }
+    let rgb = resized.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let mut encoded = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 88);
+    enc.encode(
+        rgb.as_raw(),
+        w,
+        h,
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("Failed encoding static thumbnail: {e}"))?;
+    std::fs::write(out_path, &encoded)
+        .map_err(|e| format!("Failed writing generated static thumbnail: {e}"))?;
+    Ok((w, h))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +196,8 @@ struct ImageKitUploadResponse {
     #[serde(rename = "fileId", default)]
     file_id: String,
     #[serde(default)]
+    url: String,
+    #[serde(default)]
     message: Option<String>,
     #[serde(default)]
     help: Option<String>,
@@ -161,6 +206,8 @@ struct ImageKitUploadResponse {
 #[derive(Serialize)]
 struct FinalizePayload<'a> {
     file_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail_file_id: Option<&'a str>,
     title: &'a str,
     category_slug: &'a str,
     tags: &'a [String],
@@ -532,6 +579,186 @@ pub fn start_upload_batch(
     rx
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn upload_file_via_worker_auth(
+    base_url: &str,
+    admin_token: &SecretString,
+    folder: &str,
+    file_path: &Path,
+    file_name: &str,
+    mime_type: &str,
+    sha256_opt: Option<&str>,
+    on_bytes: Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<(UploadAuthResponse, ImageKitUploadResponse, u64, u64), String> {
+    let size_bytes = std::fs::metadata(file_path)
+        .map_err(|e| format!("Cannot read {}: {e}", file_path.display()))?
+        .len();
+    let auth_t0 = Instant::now();
+    let auth_url = format!("{base_url}/api/admin/upload-auth");
+    let mut auth_json = serde_json::json!({
+        "folder": folder,
+        "file_name": file_name,
+        "file_size_bytes": size_bytes,
+    });
+    if let Some(hash) = sha256_opt {
+        auth_json["sha256_hash"] = serde_json::json!(hash);
+    }
+
+    let mut auth_resp = shared_http_agent()
+        .post(&auth_url)
+        .header(
+            "Authorization",
+            &format!("Bearer {}", admin_token.expose_secret()),
+        )
+        .header("Content-Type", "application/json")
+        .config()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .send(auth_json.to_string().as_bytes())
+        .map_err(|e| format!("Worker auth request failed: {e}"))?;
+
+    let auth_status = auth_resp.status().as_u16();
+    let auth_body = auth_resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading Worker auth response: {e}"))?;
+    let auth_ms = auth_t0.elapsed().as_millis() as u64;
+
+    if auth_status == 401 {
+        return Err(
+            "Worker rejected admin token (HTTP 401). Check your keyring WALLEX_ADMIN_TOKEN.".into(),
+        );
+    }
+    let auth_parsed: UploadAuthResponse = serde_json::from_str(&auth_body)
+        .map_err(|e| format!("Invalid Worker auth response (HTTP {auth_status}): {e}"))?;
+    if !(200..300).contains(&auth_status) || !auth_parsed.ok {
+        return Err(auth_parsed
+            .error
+            .unwrap_or_else(|| format!("Worker auth error (HTTP {auth_status})")));
+    }
+    if auth_parsed.duplicate {
+        return Ok((
+            auth_parsed,
+            ImageKitUploadResponse {
+                file_id: String::new(),
+                url: String::new(),
+                message: None,
+                help: None,
+            },
+            auth_ms,
+            0,
+        ));
+    }
+
+    if auth_parsed.upload_url.is_empty()
+        || auth_parsed.public_key.is_empty()
+        || auth_parsed.signature.is_empty()
+        || auth_parsed.token.is_empty()
+    {
+        return Err("Worker upload-auth response missing ImageKit upload signature fields".into());
+    }
+
+    let ik_t0 = Instant::now();
+    let boundary = format!(
+        "----WallexUpload{}",
+        random_hex(12).unwrap_or_else(|_| "7b8f9c2a1d".into())
+    );
+    let expire_str = auth_parsed.expire.to_string();
+    let ik_folder = if auth_parsed.folder.is_empty() {
+        folder
+    } else {
+        auth_parsed.folder.as_str()
+    };
+    let fields = [
+        ("fileName", file_name),
+        ("publicKey", auth_parsed.public_key.as_str()),
+        ("token", auth_parsed.token.as_str()),
+        ("expire", expire_str.as_str()),
+        ("signature", auth_parsed.signature.as_str()),
+        ("folder", ik_folder),
+        ("useUniqueFileName", "true"),
+    ];
+    let (prefix, suffix) = build_multipart_framing(&boundary, &fields, "file", file_name, mime_type);
+    let prefix_byte_len = prefix.len() as u64;
+    let total_body_len = prefix_byte_len + size_bytes + suffix.len() as u64;
+    let file_handle = File::open(file_path)
+        .map_err(|e| format!("Failed opening {file_name} for upload: {e}"))?;
+    let stream = Cursor::new(prefix)
+        .chain(BufReader::with_capacity(65536, file_handle))
+        .chain(Cursor::new(suffix));
+
+    let upload_timeout = Duration::from_secs(((size_bytes / 16_384) + 180).clamp(180, 1800));
+    let mut ik_resp = if let Some(cb) = on_bytes {
+        let progress_reader = ProgressReader::new(
+            stream,
+            total_body_len,
+            Box::new(move |sent, total| {
+                cb(sent.saturating_sub(prefix_byte_len).min(size_bytes), total.max(1));
+            }),
+        );
+        shared_http_agent()
+            .post(&auth_parsed.upload_url)
+            .header(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("Content-Length", &total_body_len.to_string())
+            .config()
+            .http_status_as_error(false)
+            .timeout_recv_response(Some(Duration::from_secs(90)))
+            .timeout_global(Some(upload_timeout))
+            .build()
+            .send(ureq::SendBody::from_owned_reader(progress_reader))
+    } else {
+        shared_http_agent()
+            .post(&auth_parsed.upload_url)
+            .header(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("Content-Length", &total_body_len.to_string())
+            .config()
+            .http_status_as_error(false)
+            .timeout_recv_response(Some(Duration::from_secs(90)))
+            .timeout_global(Some(upload_timeout))
+            .build()
+            .send(ureq::SendBody::from_owned_reader(stream))
+    }
+    .map_err(|e| format!("Direct ImageKit upload failed: {e}"))?;
+
+    let ik_status = ik_resp.status().as_u16();
+    let ik_body = ik_resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading ImageKit response: {e}"))?;
+    let ik_ms = ik_t0.elapsed().as_millis() as u64;
+
+    if !(200..300).contains(&ik_status) {
+        let msg = serde_json::from_str::<ImageKitUploadResponse>(&ik_body)
+            .ok()
+            .and_then(|r| r.message.or(r.help))
+            .unwrap_or_else(|| format!("ImageKit returned HTTP {ik_status}"));
+        return Err(format!("ImageKit upload error: {msg}"));
+    }
+    let ik_parsed: ImageKitUploadResponse = serde_json::from_str(&ik_body)
+        .map_err(|e| format!("Invalid ImageKit upload JSON response: {e}"))?;
+    if ik_parsed.file_id.is_empty() {
+        return Err("ImageKit upload response omitted fileId".into());
+    }
+
+    Ok((auth_parsed, ik_parsed, auth_ms, ik_ms))
+}
+
 fn execute_single_upload(
     base_url: &str,
     admin_token: &SecretString,
@@ -547,7 +774,20 @@ fn execute_single_upload(
         elapsed_ms: total_t0.elapsed().as_millis() as u64,
     };
 
-    // Stage 1: Authenticate admin & obtain short-lived ImageKit upload signature (also checks duplicate hash)
+    // Prepare automatic or optional custom thumbnail FIRST so invalid thumbnails fail clearly
+    let tmp_thumb_path = std::env::temp_dir().join(format!(
+        "wallex_static_thumb_{}_{}.jpg",
+        std::process::id(),
+        random_hex(6).unwrap_or_else(|_| "01".into())
+    ));
+    let _thumb_guard = TempFileGuard(Some(tmp_thumb_path.clone()));
+    if let Some(custom_thumb) = job.custom_thumbnail_path.as_ref() {
+        validate_and_normalize_thumbnail(custom_thumb, &tmp_thumb_path).map_err(fail)?;
+    } else {
+        generate_static_thumbnail(&job.image.path, &tmp_thumb_path, 640).map_err(fail)?;
+    }
+
+    // Stage 1 + 2: Auth + Direct upload of original wallpaper
     let _ = tx.send_blocking(UploadEvent::Progress {
         job_id: job_id.clone(),
         stage: UploadStage::Authenticating,
@@ -556,51 +796,36 @@ fn execute_single_upload(
         bytes_total: total_size,
     });
 
-    let auth_t0 = Instant::now();
-    let auth_url = format!("{base_url}/api/admin/upload-auth");
-    let auth_payload = serde_json::json!({
-        "sha256_hash": job.image.sha256_hash,
-        "file_name": job.image.file_name,
-        "file_size_bytes": total_size,
+    let tx_prog = tx.clone();
+    let jid_prog = job_id.clone();
+    let _ = tx.send_blocking(UploadEvent::Progress {
+        job_id: job_id.clone(),
+        stage: UploadStage::UploadingImageKit,
+        fraction: 0.08,
+        bytes_sent: 0,
+        bytes_total: total_size,
     });
-    let mut auth_resp = shared_http_agent()
-        .post(&auth_url)
-        .header(
-            "Authorization",
-            &format!("Bearer {}", admin_token.expose_secret()),
-        )
-        .header("Content-Type", "application/json")
-        .config()
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .send(auth_payload.to_string().as_bytes())
-        .map_err(|e| fail(format!("Worker auth request failed: {e}")))?;
+    let (auth_parsed, ik_parsed, auth_ms, orig_ik_ms) = upload_file_via_worker_auth(
+        base_url,
+        admin_token,
+        "/wallex/wallpapers",
+        &job.image.path,
+        &job.image.file_name,
+        job.image.mime_type,
+        Some(&job.image.sha256_hash),
+        Some(Box::new(move |file_sent, total_body| {
+            let frac = 0.08 + 0.67 * (file_sent as f64 / total_body.max(1) as f64).clamp(0.0, 1.0);
+            let _ = tx_prog.try_send(UploadEvent::Progress {
+                job_id: jid_prog.clone(),
+                stage: UploadStage::UploadingImageKit,
+                fraction: frac,
+                bytes_sent: file_sent,
+                bytes_total: total_size,
+            });
+        })),
+    )
+    .map_err(fail)?;
 
-    let auth_status = auth_resp.status().as_u16();
-    let auth_body = auth_resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| fail(format!("Failed reading Worker auth response: {e}")))?;
-    let auth_ms = auth_t0.elapsed().as_millis() as u64;
-
-    if auth_status == 401 {
-        return Err(fail(
-            "Worker rejected admin token (HTTP 401). Check your keyring WALLEX_ADMIN_TOKEN.".into(),
-        ));
-    }
-    let auth_parsed: UploadAuthResponse = serde_json::from_str(&auth_body).map_err(|e| {
-        fail(format!(
-            "Invalid Worker auth response (HTTP {auth_status}): {e}"
-        ))
-    })?;
-    if !(200..300).contains(&auth_status) || !auth_parsed.ok {
-        return Err(fail(
-            auth_parsed
-                .error
-                .unwrap_or_else(|| format!("Worker auth error (HTTP {auth_status})")),
-        ));
-    }
     if auth_parsed.duplicate {
         let wp = auth_parsed.wallpaper.unwrap_or(ReturnedWallpaper {
             id: job.image.sha256_hash.clone(),
@@ -625,111 +850,21 @@ fn execute_single_upload(
         });
     }
 
-    if auth_parsed.upload_url.is_empty()
-        || auth_parsed.public_key.is_empty()
-        || auth_parsed.signature.is_empty()
-        || auth_parsed.token.is_empty()
-    {
-        return Err(fail(
-            "Worker upload-auth response missing ImageKit upload signature fields".into(),
-        ));
-    }
+    // Upload thumbnail to /wallex/thumbnails
+    let thumb_name = format!("{}_thumb.jpg", &job.image.sha256_hash[..12]);
+    let (_, ik_thumb_parsed, _, thumb_ik_ms) = upload_file_via_worker_auth(
+        base_url,
+        admin_token,
+        "/wallex/thumbnails",
+        &tmp_thumb_path,
+        &thumb_name,
+        "image/jpeg",
+        None,
+        None,
+    )
+    .map_err(|e| fail(format!("Thumbnail upload failed: {e}")))?;
 
-    // Stage 2: Direct multipart stream upload from local disk to ImageKit (no compression/resizing)
-    let _ = tx.send_blocking(UploadEvent::Progress {
-        job_id: job_id.clone(),
-        stage: UploadStage::UploadingImageKit,
-        fraction: 0.08,
-        bytes_sent: 0,
-        bytes_total: total_size,
-    });
-
-    let ik_t0 = Instant::now();
-    let boundary = format!(
-        "----WallexUpload{}",
-        random_hex(12).unwrap_or_else(|_| "7b8f9c2a1d".into())
-    );
-    let expire_str = auth_parsed.expire.to_string();
-    let folder = if auth_parsed.folder.is_empty() {
-        "/wallex/wallpapers"
-    } else {
-        auth_parsed.folder.as_str()
-    };
-    let fields = [
-        ("fileName", job.image.file_name.as_str()),
-        ("publicKey", auth_parsed.public_key.as_str()),
-        ("token", auth_parsed.token.as_str()),
-        ("expire", expire_str.as_str()),
-        ("signature", auth_parsed.signature.as_str()),
-        ("folder", folder),
-        ("useUniqueFileName", "true"),
-    ];
-    let (prefix, suffix) = build_multipart_framing(
-        &boundary,
-        &fields,
-        "file",
-        &job.image.file_name,
-        job.image.mime_type,
-    );
-    let prefix_byte_len = prefix.len() as u64;
-    let total_body_len = prefix_byte_len + total_size + suffix.len() as u64;
-    let file_handle = File::open(&job.image.path)
-        .map_err(|e| fail(format!("Failed opening {} for upload: {e}", job.image.file_name)))?;
-    let stream = Cursor::new(prefix)
-        .chain(BufReader::with_capacity(65536, file_handle))
-        .chain(Cursor::new(suffix));
-
-    let tx_prog = tx.clone();
-    let jid_prog = job_id.clone();
-    let progress_reader = ProgressReader::new(
-        stream,
-        total_body_len,
-        Box::new(move |sent, total| {
-            let frac = 0.08 + 0.77 * (sent as f64 / total.max(1) as f64).clamp(0.0, 1.0);
-            let file_sent = sent.saturating_sub(prefix_byte_len).min(total_size);
-            let _ = tx_prog.try_send(UploadEvent::Progress {
-                job_id: jid_prog.clone(),
-                stage: UploadStage::UploadingImageKit,
-                fraction: frac,
-                bytes_sent: file_sent,
-                bytes_total: total_size,
-            });
-        }),
-    );
-
-    let mut ik_resp = shared_http_agent()
-        .post(&auth_parsed.upload_url)
-        .header(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )
-        .header("Content-Length", &total_body_len.to_string())
-        .config()
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(120)))
-        .build()
-        .send(ureq::SendBody::from_owned_reader(progress_reader))
-        .map_err(|e| fail(format!("Direct ImageKit upload failed: {e}")))?;
-
-    let ik_status = ik_resp.status().as_u16();
-    let ik_body = ik_resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| fail(format!("Failed reading ImageKit response: {e}")))?;
-    let ik_ms = ik_t0.elapsed().as_millis() as u64;
-
-    if !(200..300).contains(&ik_status) {
-        let msg = serde_json::from_str::<ImageKitUploadResponse>(&ik_body)
-            .ok()
-            .and_then(|r| r.message.or(r.help))
-            .unwrap_or_else(|| format!("ImageKit returned HTTP {ik_status}"));
-        return Err(fail(format!("ImageKit upload error: {msg}")));
-    }
-    let ik_parsed: ImageKitUploadResponse = serde_json::from_str(&ik_body)
-        .map_err(|e| fail(format!("Invalid ImageKit upload JSON response: {e}")))?;
-    if ik_parsed.file_id.is_empty() {
-        return Err(fail("ImageKit upload response omitted fileId".into()));
-    }
+    let ik_ms = orig_ik_ms + thumb_ik_ms;
 
     // Stage 3: Finalize metadata in Cloudflare D1 via Worker validation
     let _ = tx.send_blocking(UploadEvent::Progress {
@@ -744,6 +879,7 @@ fn execute_single_upload(
     let fin_url = format!("{base_url}/api/admin/upload-finalize");
     let fin_body = serde_json::to_string(&FinalizePayload {
         file_id: &ik_parsed.file_id,
+        thumbnail_file_id: Some(ik_thumb_parsed.file_id.as_str()),
         title: &job.title,
         category_slug: &job.category_slug,
         tags: &job.tags,
@@ -947,6 +1083,250 @@ pub fn create_remote_category(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LiveCloudUploadRequest {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub local_video_path: PathBuf,
+    pub custom_thumbnail_path: Option<PathBuf>,
+    pub category_slug: String,
+    pub duration_secs: f64,
+    pub width: u32,
+    pub height: u32,
+    pub file_size_bytes: u64,
+    pub video_format: String,
+    pub has_audio: bool,
+    pub audio_allowed: bool,
+    pub published: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveCloudUploadResult {
+    pub video_url: String,
+    pub thumbnail_url: String,
+    pub imagekit_file_id: String,
+    pub imagekit_thumbnail_id: String,
+}
+
+/// Uploads a live video and its verified non-black thumbnail directly to ImageKit and registers it in Worker D1.
+pub fn upload_live_wallpaper_to_cloud(
+    worker_base_url: &str,
+    admin_token: &SecretString,
+    req: &LiveCloudUploadRequest,
+) -> Result<LiveCloudUploadResult, String> {
+    let base_url = worker_base_url.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        return Err("Worker API URL is empty".into());
+    }
+
+    let tmp_thumb = std::env::temp_dir().join(format!(
+        "wallex_live_thumb_{}_{}.jpg",
+        std::process::id(),
+        random_hex(6).unwrap_or_else(|_| "01".into())
+    ));
+    let _guard = TempFileGuard(Some(tmp_thumb.clone()));
+    if let Some(custom_p) = req.custom_thumbnail_path.as_ref() {
+        validate_and_normalize_thumbnail(custom_p, &tmp_thumb)?;
+    } else {
+        generate_video_thumbnail(&req.local_video_path, &tmp_thumb)?;
+    }
+
+    let thumb_name = format!("{}_thumb.jpg", req.id);
+    let (_, ik_thumb, _, _) = upload_file_via_worker_auth(
+        base_url,
+        admin_token,
+        "/wallex/live-thumbnails",
+        &tmp_thumb,
+        &thumb_name,
+        "image/jpeg",
+        None,
+        None,
+    )
+    .map_err(|e| format!("Live thumbnail upload failed: {e}"))?;
+
+    if ik_thumb.url.is_empty() {
+        return Err("ImageKit thumbnail upload did not return a thumbnail URL".into());
+    }
+
+    let ext = if req.video_format.eq_ignore_ascii_case("WEBM") {
+        "webm"
+    } else {
+        "mp4"
+    };
+    let mime = if ext == "webm" { "video/webm" } else { "video/mp4" };
+    let video_name = req
+        .local_video_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}.{ext}", req.id));
+
+    let (_, ik_video, _, _) = upload_file_via_worker_auth(
+        base_url,
+        admin_token,
+        "/wallex/live-videos",
+        &req.local_video_path,
+        &video_name,
+        mime,
+        None,
+        None,
+    )
+    .map_err(|e| format!("Live video upload failed: {e}"))?;
+
+    if ik_video.url.is_empty() {
+        return Err("ImageKit video upload did not return a video URL".into());
+    }
+
+    let body = serde_json::json!({
+        "id": req.id,
+        "title": req.title,
+        "description": req.description,
+        "video_url": ik_video.url,
+        "thumbnail_url": ik_thumb.url,
+        "imagekit_file_id": ik_video.file_id,
+        "imagekit_thumbnail_id": ik_thumb.file_id,
+        "category_slug": req.category_slug,
+        "duration_secs": req.duration_secs,
+        "width": req.width,
+        "height": req.height,
+        "file_size_bytes": req.file_size_bytes,
+        "video_format": req.video_format,
+        "has_audio": req.has_audio,
+        "audio_allowed": req.audio_allowed,
+        "published": req.published,
+        "created_at": req.created_at,
+    });
+
+    let body_bytes = body.to_string().into_bytes();
+    let reg_url = format!("{base_url}/api/admin/live-wallpapers");
+    let mut reg_ok = false;
+    let mut last_reg_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(600 * attempt as u64));
+        }
+        match shared_http_agent()
+            .post(&reg_url)
+            .header(
+                "Authorization",
+                &format!("Bearer {}", admin_token.expose_secret()),
+            )
+            .header("Content-Type", "application/json")
+            .config()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .send(&body_bytes)
+        {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                let txt = resp.body_mut().read_to_string().unwrap_or_default();
+                if (200..300).contains(&status) {
+                    reg_ok = true;
+                    break;
+                }
+                let msg = serde_json::from_str::<JsonErrorBody>(&txt)
+                    .ok()
+                    .and_then(|b| b.error.or(b.message))
+                    .unwrap_or_else(|| format!("HTTP {status}"));
+                last_reg_err = format!("Worker live catalog registration failed: {msg}");
+                if status < 500 && status != 429 {
+                    return Err(last_reg_err);
+                }
+            }
+            Err(e) => {
+                last_reg_err = format!("Worker live wallpaper registration failed: {e}");
+            }
+        }
+    }
+    if !reg_ok {
+        return Err(last_reg_err);
+    }
+
+    Ok(LiveCloudUploadResult {
+        video_url: ik_video.url,
+        thumbnail_url: ik_thumb.url,
+        imagekit_file_id: ik_video.file_id,
+        imagekit_thumbnail_id: ik_thumb.file_id,
+    })
+}
+
+pub fn update_remote_live_wallpaper(
+    worker_base_url: &str,
+    admin_token: &SecretString,
+    id: &str,
+    title: &str,
+    description: &str,
+    category_slug: &str,
+    audio_allowed: bool,
+    published: bool,
+) -> Result<(), String> {
+    let base_url = worker_base_url.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::json!({
+        "title": title,
+        "description": description,
+        "category_slug": category_slug,
+        "audio_allowed": audio_allowed,
+        "published": published,
+    });
+    let resp = shared_http_agent()
+        .patch(&format!("{base_url}/api/admin/live-wallpapers/{id}"))
+        .header(
+            "Authorization",
+            &format!("Bearer {}", admin_token.expose_secret()),
+        )
+        .header("Content-Type", "application/json")
+        .config()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .send(body.to_string().as_bytes())
+        .map_err(|e| format!("Remote live wallpaper update failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Ok(());
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Remote update rejected (HTTP {status})"));
+    }
+    Ok(())
+}
+
+pub fn delete_remote_live_wallpaper(
+    worker_base_url: &str,
+    admin_token: &SecretString,
+    id: &str,
+) -> Result<(), String> {
+    let base_url = worker_base_url.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        return Ok(());
+    }
+    let resp = shared_http_agent()
+        .delete(&format!("{base_url}/api/admin/live-wallpapers/{id}"))
+        .header(
+            "Authorization",
+            &format!("Bearer {}", admin_token.expose_secret()),
+        )
+        .config()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .call()
+        .map_err(|e| format!("Remote live wallpaper delete failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 || (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("Remote delete rejected (HTTP {status})"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1393,30 @@ mod tests {
         let body_end = out.len() - suffix.len();
         assert_eq!(&out[body_start..body_end], orig_bytes.as_slice());
         assert!(!events.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generate_static_thumbnail_preserves_aspect_and_rejects_invalid() {
+        let dir = std::env::temp_dir().join(format!("wallex_static_thumb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_png = dir.join("wide.png");
+        let img = image::RgbImage::from_fn(1280, 640, |x, y| {
+            image::Rgb([((x / 5) % 255) as u8, ((y / 3) % 255) as u8, 180])
+        });
+        img.save_with_format(&src_png, image::ImageFormat::Png).unwrap();
+
+        let out_jpg = dir.join("wide_thumb.jpg");
+        let (tw, th) = generate_static_thumbnail(&src_png, &out_jpg, 640).expect("static thumb");
+        assert_eq!((tw, th), (640, 320));
+        assert!(out_jpg.is_file());
+
+        let bad = dir.join("corrupt.png");
+        std::fs::write(&bad, b"broken-image-data").unwrap();
+        assert!(generate_static_thumbnail(&bad, &dir.join("bad_thumb.jpg"), 640).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

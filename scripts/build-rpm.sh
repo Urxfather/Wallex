@@ -15,6 +15,7 @@ mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 
 cp "${REPO_ROOT}/target/release/wallex" "${RPM_TOP}/SOURCES/wallex"
 cp -a "${REPO_ROOT}/assets" "${RPM_TOP}/SOURCES/assets"
+cp "${REPO_ROOT}/scripts/setup-waywallen.sh" "${RPM_TOP}/SOURCES/setup-waywallen.sh"
 cp "${REPO_ROOT}/packaging/wallex.spec" "${RPM_TOP}/SPECS/wallex.spec"
 
 rpmbuild -bb \

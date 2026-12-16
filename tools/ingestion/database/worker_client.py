@@ -524,6 +524,49 @@ class WallexWorkerClient:
                     http_status=ik_resp.status_code,
                 )
 
+        thumb_file_id: Optional[str] = None
+        if thumb_path is not None and thumb_path.is_file():
+            try:
+                t_size = thumb_path.stat().st_size
+                t_mime = mimetypes.guess_type(thumb_path.name)[0] or "image/webp"
+                t_auth = self._session().post(
+                    f"{self.base_url}/api/admin/upload-auth",
+                    json={"folder": "/wallex/thumbnails", "file_size_bytes": t_size},
+                    headers={**self._auth_headers(), "Content-Type": "application/json"},
+                    timeout=self.config.request_timeout_secs,
+                )
+                if 200 <= t_auth.status_code < 300:
+                    td = t_auth.json()
+                    if isinstance(td, dict) and td.get("public_key") and td.get("signature") and td.get("token"):
+                        t_fields = [
+                            ("fileName", thumb_path.name),
+                            ("publicKey", str(td["public_key"])),
+                            ("signature", str(td["signature"])),
+                            ("expire", str(td["expire"])),
+                            ("token", str(td["token"])),
+                            ("folder", str(td.get("folder") or "/wallex/thumbnails")),
+                            ("useUniqueFileName", "true"),
+                        ]
+                        with thumb_path.open("rb") as tfh:
+                            t_stream = StreamingMultipartBody(
+                                fields=t_fields,
+                                files=[("file", thumb_path.name, t_mime, tfh, t_size)],
+                            )
+                            t_up = self._session().post(
+                                str(td.get("upload_url") or "https://upload.imagekit.io/api/v1/files/upload"),
+                                data=t_stream,
+                                headers={
+                                    "Content-Type": t_stream.content_type,
+                                    "Content-Length": str(len(t_stream)),
+                                    "User-Agent": self.config.user_agent,
+                                },
+                                timeout=self._adaptive_upload_timeout(t_size),
+                            )
+                        if 200 <= t_up.status_code < 300:
+                            thumb_file_id = str(t_up.json().get("fileId") or "").strip() or None
+            except Exception:
+                thumb_file_id = None
+
         fin_url = f"{self.base_url}/api/admin/upload-finalize"
         fin_payload = {
             "file_id": file_id,
@@ -543,6 +586,8 @@ class WallexWorkerClient:
             "ai_confidence": item.ai_confidence,
             "needs_review": item.needs_review,
         }
+        if thumb_file_id:
+            fin_payload["thumbnail_file_id"] = thumb_file_id
         try:
             fin_resp = self._session().post(
                 fin_url,

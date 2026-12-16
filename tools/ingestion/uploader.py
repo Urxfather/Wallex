@@ -27,7 +27,7 @@ from typing import BinaryIO, Callable, Dict, List, Optional, Tuple
 
 import requests
 from dotenv import load_dotenv
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 VALID_CATEGORIES: Tuple[str, ...] = (
     "landscape",
@@ -81,6 +81,7 @@ class UploadPayload:
     original_url: str
     category_slug: str
     tags: List[str]
+    thumbnail_path: Optional[Path] = None
 
 
 def load_environment() -> None:
@@ -254,6 +255,7 @@ class MultipartProgressStream:
         file_obj: BinaryIO,
         file_size: int,
         progress_cb: Optional[Callable[[int, int], None]] = None,
+        extra_files: Optional[List[Tuple[str, str, str, bytes]]] = None,
     ) -> None:
         self.boundary = f"----WallexBoundary{uuid.uuid4().hex}"
         self._file_obj = file_obj
@@ -267,6 +269,17 @@ class MultipartProgressStream:
                 f'Content-Disposition: form-data; name="{safe_name}"\r\n\r\n'.encode("utf-8")
             )
             prefix_buf.write(value.encode("utf-8"))
+            prefix_buf.write(b"\r\n")
+
+        for extra_field, extra_filename, extra_mime, extra_bytes in (extra_files or []):
+            safe_ef = extra_field.replace('"', "")
+            safe_efn = extra_filename.replace('"', "_")
+            prefix_buf.write(f"--{self.boundary}\r\n".encode("utf-8"))
+            prefix_buf.write(
+                f'Content-Disposition: form-data; name="{safe_ef}"; filename="{safe_efn}"\r\n'.encode("utf-8")
+            )
+            prefix_buf.write(f"Content-Type: {extra_mime}\r\n\r\n".encode("utf-8"))
+            prefix_buf.write(extra_bytes)
             prefix_buf.write(b"\r\n")
 
         safe_filename = filename.replace('"', "_")
@@ -348,6 +361,40 @@ def render_terminal_progress(sent: int, total: int, width: int = 28) -> None:
     sys.stdout.flush()
 
 
+def generate_static_thumbnail_bytes(
+    image_path: Path,
+    custom_thumb: Optional[Path] = None,
+    max_edge: int = 640,
+) -> Tuple[bytes, str, str]:
+    """Generate or validate an EXIF-corrected aspect-ratio-preserving thumbnail for upload."""
+    src = custom_thumb if custom_thumb is not None else image_path
+    if not src.is_file():
+        raise UploaderError(f"Thumbnail source file not found: {src}")
+    try:
+        with Image.open(src) as img:
+            upright = ImageOps.exif_transpose(img)
+            if upright.width <= 0 or upright.height <= 0:
+                raise UploaderError(f"Thumbnail image has invalid dimensions: {src.name}")
+            if upright.mode not in ("RGB", "RGBA"):
+                upright = upright.convert("RGB")
+            elif upright.mode == "RGBA":
+                # Composite transparency cleanly when encoding JPEG/WebP
+                bg = Image.new("RGBA", upright.size, (18, 18, 22, 255))
+                bg.alpha_composite(upright)
+                upright = bg.convert("RGB")
+            upright.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            upright.save(buf, format="JPEG", quality=88, optimize=True)
+            data = buf.getvalue()
+            if not data:
+                raise UploaderError("Generated thumbnail encoded to 0 bytes.")
+            return data, f"{image_path.stem}_thumb.jpg", "image/jpeg"
+    except UploaderError:
+        raise
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise UploaderError(f"Failed creating thumbnail from '{src.name}': {exc}") from exc
+
+
 def upload_wallpaper(
     endpoint: str,
     admin_token: str,
@@ -356,6 +403,10 @@ def upload_wallpaper(
     timeout: Tuple[int, int] = DEFAULT_TIMEOUT_SECS,
 ) -> Dict[str, object]:
     """Send multipart/form-data POST request to /api/admin/upload."""
+    thumb_bytes, thumb_name, thumb_mime = generate_static_thumbnail_bytes(
+        payload.image.path,
+        custom_thumb=payload.thumbnail_path,
+    )
     fields = [
         ("title", payload.title),
         ("source_name", payload.source_name),
@@ -377,6 +428,7 @@ def upload_wallpaper(
                 file_obj=fh,
                 file_size=payload.image.size_bytes,
                 progress_cb=progress_fn,
+                extra_files=[("thumbnail", thumb_name, thumb_mime, thumb_bytes)],
             )
             headers = {
                 "Authorization": f"Bearer {admin_token}",
@@ -525,6 +577,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-name", default=None, help="Source attribution name")
     parser.add_argument("--source-url", default="", help="Attribution source page URL")
     parser.add_argument("--original-url", default="", help="Original upstream image URL")
+    parser.add_argument("--thumbnail", default=None, help="Optional custom thumbnail image path")
     parser.add_argument("--workers", type=int, default=3, help="Parallel uploads for --directory (default: 3)")
     parser.add_argument("--dry-run", action="store_true", help="List files and chosen categories without uploading")
     parser.add_argument(
@@ -641,6 +694,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 original_url=(args.original_url or "").strip(),
                 category_slug=(args.category_slug or "other").strip().lower(),
                 tags=parse_tags(args.tags or ""),
+                thumbnail_path=clean_user_path(args.thumbnail) if args.thumbnail else None,
             )
 
         if args.dry_run:

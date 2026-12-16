@@ -1,21 +1,29 @@
 pub mod renderer;
 
-use crate::services::{LivePlaybackManager, LivePlaybackState};
+use crate::backend::cloudflare_catalog::{fetch_remote_live_wallpapers, DEFAULT_WALLEX_API_URL};
+use crate::services::{
+    generate_video_thumbnail, is_valid_thumbnail_file, DesktopKeyring, LiveEngineBackend,
+    LivePlaybackManager, LivePlaybackState,
+};
 use crate::storage::{SettingsStore, SqliteStorage};
-use crate::utils::diagnostics::format_bytes;
+use crate::utils::crypto::sha256_hex;
+use crate::utils::diagnostics::{format_bytes, trace_log};
+use crate::utils::http::shared_http_agent;
 use crate::utils::paths::AppPaths;
 use crate::wallpaper::{
-    CategoryInfo, LiveAudioMode, LiveDownloadRecord, LivePlaybackQuality, LiveWallpaper,
+    CategoryInfo, LiveAudioMode, LiveDownloadRecord, LiveEnginePreference, LivePlaybackQuality,
+    LiveWallpaper, WaywallenHwdec,
 };
 use adw::prelude::*;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use std::cell::RefCell;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveFilterTab {
@@ -30,11 +38,14 @@ pub struct LiveWallpapersDashboard {
     pub root: gtk4::ScrolledWindow,
     flow: gtk4::FlowBox,
     status_badge: gtk4::Label,
+    engine_info_lbl: gtk4::Label,
     stop_btn: gtk4::Button,
     audio_dd: gtk4::DropDown,
     mute_btn: gtk4::ToggleButton,
     volume_scale: gtk4::Scale,
     audio_hint_lbl: gtk4::Label,
+    engine_dd: gtk4::DropDown,
+    hwdec_dd: gtk4::DropDown,
     quality_dd: gtk4::DropDown,
     pause_fs_chk: gtk4::CheckButton,
     pause_lock_chk: gtk4::CheckButton,
@@ -43,13 +54,17 @@ pub struct LiveWallpapersDashboard {
     search_entry: gtk4::SearchEntry,
     category_dd: gtk4::DropDown,
     items: Rc<RefCell<Vec<LiveWallpaper>>>,
+    remote_cache: Rc<RefCell<Vec<LiveWallpaper>>>,
     categories: Rc<RefCell<Vec<(String, String)>>>,
     downloaded_ids: Rc<RefCell<HashSet<String>>>,
     active_tab: Rc<RefCell<LiveFilterTab>>,
     storage: SqliteStorage,
     settings_store: SettingsStore,
     live_mgr: LivePlaybackManager,
+    paths: AppPaths,
+    remote_sync_in_flight: Rc<Cell<bool>>,
     on_toast: Rc<dyn Fn(&str)>,
+    on_count_changed: Rc<RefCell<Option<Rc<dyn Fn(usize)>>>>,
 }
 
 impl LiveWallpapersDashboard {
@@ -57,7 +72,7 @@ impl LiveWallpapersDashboard {
         storage: SqliteStorage,
         settings_store: SettingsStore,
         live_mgr: LivePlaybackManager,
-        _paths: AppPaths,
+        paths: AppPaths,
         on_toast: Rc<dyn Fn(&str)>,
     ) -> Self {
         let outer = gtk4::Box::builder()
@@ -151,6 +166,21 @@ impl LiveWallpapersDashboard {
         ]);
         quality_dd.set_selected(cur.playback_quality.index());
 
+        let engine_dd = gtk4::DropDown::from_strings(&[
+            "Auto (Waywallen Primary)",
+            "Waywallen Engine",
+            "Legacy GTK4 Fallback",
+        ]);
+        engine_dd.set_selected(cur.engine_preference.index());
+
+        let hwdec_dd = gtk4::DropDown::from_strings(&[
+            "Auto (Vulkan -> VA-API -> SW)",
+            "Vulkan (SW Fallback)",
+            "VA-API (SW Fallback)",
+            "Software Only",
+        ]);
+        hwdec_dd.set_selected(cur.hwdec_mode.index());
+
         let pause_fs_chk = gtk4::CheckButton::with_label("Pause on Fullscreen");
         pause_fs_chk.set_active(cur.pause_on_fullscreen);
         let pause_lock_chk = gtk4::CheckButton::with_label("Pause on Lock");
@@ -167,6 +197,23 @@ impl LiveWallpapersDashboard {
         perf_row.append(&pause_bat_chk);
         perf_row.append(&restore_login_chk);
         ctrl_card.append(&perf_row);
+
+        let engine_row = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(10)
+            .build();
+        let engine_info_lbl = gtk4::Label::new(Some("Detecting Waywallen engine..."));
+        engine_info_lbl.set_xalign(0.0);
+        engine_info_lbl.set_hexpand(true);
+        engine_info_lbl.set_wrap(true);
+        engine_info_lbl.add_css_class("caption");
+        engine_info_lbl.set_opacity(0.8);
+        engine_row.append(&gtk4::Label::new(Some("Engine:")));
+        engine_row.append(&engine_dd);
+        engine_row.append(&gtk4::Label::new(Some("Decode:")));
+        engine_row.append(&hwdec_dd);
+        engine_row.append(&engine_info_lbl);
+        ctrl_card.append(&engine_row);
 
         outer.append(&ctrl_card);
 
@@ -224,11 +271,14 @@ impl LiveWallpapersDashboard {
             root,
             flow,
             status_badge,
+            engine_info_lbl,
             stop_btn,
             audio_dd,
             mute_btn,
             volume_scale,
             audio_hint_lbl,
+            engine_dd,
+            hwdec_dd,
             quality_dd,
             pause_fs_chk,
             pause_lock_chk,
@@ -237,13 +287,17 @@ impl LiveWallpapersDashboard {
             search_entry,
             category_dd,
             items: Rc::new(RefCell::new(Vec::new())),
+            remote_cache: Rc::new(RefCell::new(Vec::new())),
             categories: Rc::new(RefCell::new(vec![("".to_string(), "All Categories".to_string())])),
             downloaded_ids: Rc::new(RefCell::new(HashSet::new())),
             active_tab: Rc::new(RefCell::new(LiveFilterTab::All)),
             storage,
             settings_store,
             live_mgr,
+            paths,
+            remote_sync_in_flight: Rc::new(Cell::new(false)),
             on_toast,
+            on_count_changed: Rc::new(RefCell::new(None)),
         };
 
         dash.wire_controls(tab_all, tab_fav, tab_rec, tab_dl);
@@ -264,9 +318,28 @@ impl LiveWallpapersDashboard {
                 let st = d.settings_store.get().live_wallpaper;
                 if let Some(active_id) = st.active_live_wallpaper_id.as_deref() {
                     if let Some(lw) = d.items.borrow().iter().find(|x| x.id == active_id).cloned() {
-                        d.live_mgr.update_live_audio(&st, lw.has_audio, lw.audio_allowed);
+                        let mgr = d.live_mgr.clone();
+                        std::thread::spawn(move || {
+                            mgr.update_live_audio(&st, lw.has_audio, lw.audio_allowed);
+                        });
                     }
                 }
+            })
+        };
+        let sync_policy_to_engine = {
+            let d = self.clone();
+            Rc::new(move || {
+                let st = d.settings_store.get().live_wallpaper;
+                let (has_audio, audio_allowed) = st
+                    .active_live_wallpaper_id
+                    .as_deref()
+                    .and_then(|aid| d.items.borrow().iter().find(|x| x.id == aid).cloned())
+                    .map(|lw| (lw.has_audio, lw.audio_allowed))
+                    .unwrap_or((false, false));
+                let mgr = d.live_mgr.clone();
+                std::thread::spawn(move || {
+                    mgr.sync_performance_policy(&st, has_audio, audio_allowed);
+                });
             })
         };
 
@@ -331,33 +404,62 @@ impl LiveWallpapersDashboard {
             });
         }
 
-        // Quality & Power toggles
+        // Engine, Decode, Quality & Power toggles
+        {
+            let d = self.clone();
+            self.engine_dd.connect_selected_notify(move |dd| {
+                let pref = LiveEnginePreference::from_index(dd.selected());
+                let _ = d.settings_store.update(Box::new(move |s: &mut crate::wallpaper::AppSettings| {
+                    s.live_wallpaper.engine_preference = pref;
+                }));
+                d.refresh_telemetry_async();
+            });
+        }
+        {
+            let d = self.clone();
+            let sync_p = sync_policy_to_engine.clone();
+            self.hwdec_dd.connect_selected_notify(move |dd| {
+                let hw = WaywallenHwdec::from_index(dd.selected());
+                let _ = d.settings_store.update(Box::new(move |s: &mut crate::wallpaper::AppSettings| {
+                    s.live_wallpaper.hwdec_mode = hw;
+                }));
+                sync_p();
+            });
+        }
         {
             let ss = self.settings_store.clone();
+            let sync_p = sync_policy_to_engine.clone();
             self.quality_dd.connect_selected_notify(move |dd| {
                 let q = LivePlaybackQuality::from_index(dd.selected());
                 let _ = ss.update(Box::new(move |s: &mut crate::wallpaper::AppSettings| s.live_wallpaper.playback_quality = q));
+                sync_p();
             });
         }
         {
             let ss = self.settings_store.clone();
+            let sync_p = sync_policy_to_engine.clone();
             self.pause_fs_chk.connect_toggled(move |c| {
                 let v = c.is_active();
                 let _ = ss.update(Box::new(move |s: &mut crate::wallpaper::AppSettings| s.live_wallpaper.pause_on_fullscreen = v));
+                sync_p();
             });
         }
         {
             let ss = self.settings_store.clone();
+            let sync_p = sync_policy_to_engine.clone();
             self.pause_lock_chk.connect_toggled(move |c| {
                 let v = c.is_active();
                 let _ = ss.update(Box::new(move |s: &mut crate::wallpaper::AppSettings| s.live_wallpaper.pause_on_lock = v));
+                sync_p();
             });
         }
         {
             let ss = self.settings_store.clone();
+            let sync_p = sync_policy_to_engine;
             self.pause_bat_chk.connect_toggled(move |c| {
                 let v = c.is_active();
                 let _ = ss.update(Box::new(move |s: &mut crate::wallpaper::AppSettings| s.live_wallpaper.pause_on_battery = v));
+                sync_p();
             });
         }
         {
@@ -422,8 +524,64 @@ impl LiveWallpapersDashboard {
         *self.categories.borrow_mut() = pairs;
     }
 
+    pub fn set_on_count_changed(&self, cb: Rc<dyn Fn(usize)>) {
+        *self.on_count_changed.borrow_mut() = Some(cb);
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.items.borrow().len()
+    }
+
+    pub fn refresh_remote(&self) {
+        self.remote_cache.borrow_mut().clear();
+        self.reload();
+    }
+
+    fn merge_with_remote(&self, local_all: Vec<LiveWallpaper>, remote: &[LiveWallpaper]) -> Vec<LiveWallpaper> {
+        let mut local_by_id: HashMap<String, LiveWallpaper> =
+            local_all.into_iter().map(|x| (x.id.clone(), x)).collect();
+        let live_dir = self.paths.data_dir.join("live_wallpapers");
+        let mut extra_dl = HashSet::new();
+        let mut merged = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        for r_orig in remote {
+            let mut r = r_orig.clone();
+            seen_ids.insert(r.id.clone());
+            let ext = if r.video_format.eq_ignore_ascii_case("WEBM") { "webm" } else { "mp4" };
+            if live_dir.join(format!("{}.{ext}", r.id)).is_file() {
+                extra_dl.insert(r.id.clone());
+            }
+            if let Some(loc) = local_by_id.remove(&r.id) {
+                r.is_favorite = loc.is_favorite;
+                r.last_used_at = loc.last_used_at;
+                if PathBuf::from(&loc.video_url).is_file() {
+                    extra_dl.insert(r.id.clone());
+                }
+                if r.thumbnail_url.trim().is_empty() && !loc.thumbnail_url.trim().is_empty() {
+                    r.thumbnail_url = loc.thumbnail_url;
+                }
+            }
+            if r.published {
+                merged.push(r);
+            }
+        }
+        for (id, loc) in local_by_id {
+            if !seen_ids.contains(&id) && loc.published {
+                if PathBuf::from(&loc.video_url).is_file() {
+                    extra_dl.insert(loc.id.clone());
+                }
+                merged.push(loc);
+            }
+        }
+        if !extra_dl.is_empty() {
+            self.downloaded_ids.borrow_mut().extend(extra_dl);
+        }
+        merged
+    }
+
     pub fn reload(&self) {
-        let list = self.storage.list_live_wallpapers(true).unwrap_or_default();
+        let local_all = self.storage.list_live_wallpapers(false).unwrap_or_default();
         let dls: HashSet<String> = self
             .storage
             .list_live_downloads()
@@ -431,13 +589,115 @@ impl LiveWallpapersDashboard {
             .into_iter()
             .map(|d| d.wallpaper_id)
             .collect();
-        *self.items.borrow_mut() = list;
         *self.downloaded_ids.borrow_mut() = dls;
+        let cached_remote = self.remote_cache.borrow().clone();
+        let merged = self.merge_with_remote(local_all, &cached_remote);
+        let merged_len = merged.len();
+        *self.items.borrow_mut() = merged;
+        if let Some(cb) = self.on_count_changed.borrow().as_ref() {
+            cb(merged_len);
+        }
         self.refresh_status_badge();
+        self.refresh_telemetry_async();
         self.render_grid();
+        if cached_remote.is_empty() {
+            self.sync_remote_catalog_async();
+        }
+    }
+
+    fn sync_remote_catalog_async(&self) {
+        if self.remote_sync_in_flight.replace(true) {
+            return;
+        }
+        let api_url = DesktopKeyring
+            .load_api_url()
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_WALLEX_API_URL.to_string());
+        let (tx, rx) = async_channel::bounded::<Result<Vec<LiveWallpaper>, String>>(1);
+        std::thread::Builder::new()
+            .name("wallex-live-sync".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(fetch_remote_live_wallpapers(&api_url));
+            })
+            .ok();
+
+        let d = self.clone();
+        glib::spawn_future_local(async move {
+            let res = rx.recv().await.unwrap_or_else(|_| Err("channel closed".into()));
+            d.remote_sync_in_flight.set(false);
+            let remote = match res {
+                Ok(v) => {
+                    trace_log("LiveCatalog", format!("fetched {} remote live wallpaper(s)", v.len()));
+                    v
+                }
+                Err(e) => {
+                    trace_log("LiveCatalog", format!("remote live fetch error: {e}"));
+                    return;
+                }
+            };
+            if remote.is_empty() {
+                return;
+            }
+            *d.remote_cache.borrow_mut() = remote.clone();
+            let local_all = d.storage.list_live_wallpapers(false).unwrap_or_default();
+            let merged = d.merge_with_remote(local_all, &remote);
+            let merged_len = merged.len();
+            *d.items.borrow_mut() = merged;
+            if let Some(cb) = d.on_count_changed.borrow().as_ref() {
+                cb(merged_len);
+            }
+            d.render_grid();
+        });
+    }
+
+    pub fn refresh_telemetry_async(&self) {
+        let mgr = self.live_mgr.clone();
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        std::thread::spawn(move || {
+            let t = mgr.waywallen().probe_telemetry();
+            let backend = mgr.active_backend();
+            let line = if !t.installed {
+                format!(
+                    "Waywallen not detected (using {}); run setup-waywallen.sh to enable hardware-composited GNOME Wayland video wallpapers.",
+                    backend.label()
+                )
+            } else {
+                let disp = if t.displays.is_empty() {
+                    "no GNOME display attached yet".to_string()
+                } else {
+                    t.displays
+                        .iter()
+                        .map(|d| format!("{}x{} ({})", d.width, d.height, d.name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let dec = t.decoder_mode.unwrap_or_else(|| "idle".to_string());
+                let res_usage = match (t.renderer_rss_kb, t.renderer_cpu_pct) {
+                    (Some(kb), Some(cpu)) => format!(" · Renderer {} MB / {:.1}% CPU", kb / 1024, cpu),
+                    _ => String::new(),
+                };
+                format!(
+                    "Waywallen [{}] · Ext: {} · Display: {} · Decode: {}{}",
+                    t.daemon_state, t.extension_state, disp, dec, res_usage
+                )
+            };
+            let _ = tx.send_blocking(line);
+        });
+        let lbl = self.engine_info_lbl.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(line) = rx.recv().await {
+                lbl.set_text(&line);
+            }
+        });
     }
 
     pub fn refresh_status_badge(&self) {
+        let backend_tag = match self.live_mgr.active_backend() {
+            LiveEngineBackend::Waywallen => "Waywallen",
+            LiveEngineBackend::LegacyGtk => "Fallback",
+        };
         match self.live_mgr.state() {
             LivePlaybackState::Stopped => {
                 self.status_badge.set_text("Stopped");
@@ -456,8 +716,8 @@ impl LiveWallpapersDashboard {
                 ..
             } => {
                 let txt = match paused_reason {
-                    Some(r) => format!("{r}: {title}"),
-                    None => format!("Playing: {title}"),
+                    Some(r) => format!("{r}: {title} ({backend_tag})"),
+                    None => format!("Playing ({backend_tag}): {title}"),
                 };
                 self.status_badge.set_text(&txt);
                 self.status_badge.add_css_class("badge-chip-live");
@@ -467,40 +727,82 @@ impl LiveWallpapersDashboard {
     }
 
     pub fn apply_wallpaper(&self, lw: &LiveWallpaper) {
+        self.status_badge.set_text(&format!("Starting: {}...", lw.title));
         let mut lw_settings = self.settings_store.get().live_wallpaper;
-        match self.live_mgr.apply_live_wallpaper(lw, &mut lw_settings) {
-            Ok(ext_new) => {
-                let lw_set_clone = lw_settings.clone();
-                let _ = self
-                    .settings_store
-                    .update(Box::new(move |s: &mut crate::wallpaper::AppSettings| s.live_wallpaper = lw_set_clone));
-                let _ = self.storage.mark_live_used(&lw.id);
-                if let Ok(local) = self.live_mgr.ensure_local_video(lw) {
-                    let _ = self.storage.record_live_download(&LiveDownloadRecord {
-                        wallpaper_id: lw.id.clone(),
-                        title: lw.title.clone(),
-                        local_video_path: local.to_string_lossy().to_string(),
-                        local_thumbnail_path: lw.thumbnail_url.clone(),
-                        file_size_bytes: lw.file_size_bytes,
-                        created_at: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0),
-                    });
+        let mgr = self.live_mgr.clone();
+        let lw_bg = lw.clone();
+        let (tx, rx) = async_channel::bounded::<(Result<bool, String>, crate::wallpaper::LiveWallpaperSettings, Option<PathBuf>)>(1);
+        std::thread::spawn(move || {
+            let res = mgr.apply_live_wallpaper(&lw_bg, &mut lw_settings);
+            let local_p = if res.is_ok() {
+                mgr.ensure_local_video(&lw_bg).ok()
+            } else {
+                None
+            };
+            let _ = tx.send_blocking((res, lw_settings, local_p));
+        });
+
+        let d = self.clone();
+        let lw_ui = lw.clone();
+        glib::spawn_future_local(async move {
+            let Ok((res, updated_settings, local_p)) = rx.recv().await else {
+                return;
+            };
+            match res {
+                Ok(ext_new) => {
+                    let _ = d
+                        .settings_store
+                        .update(Box::new(move |s: &mut crate::wallpaper::AppSettings| {
+                            s.live_wallpaper = updated_settings
+                        }));
+                    let mut saved_lw = lw_ui.clone();
+                    if let Some(ref local) = local_p {
+                        if !saved_lw.thumbnail_url.starts_with("http://")
+                            && !saved_lw.thumbnail_url.starts_with("https://")
+                            && !is_valid_thumbnail_file(Path::new(&saved_lw.thumbnail_url))
+                        {
+                            let live_dir = d.paths.data_dir.join("live_wallpapers");
+                            let repaired_thumb = live_dir.join(format!("{}_thumb.jpg", saved_lw.id));
+                            if generate_video_thumbnail(local, &repaired_thumb).is_ok() {
+                                saved_lw.thumbnail_url = repaired_thumb.to_string_lossy().to_string();
+                            }
+                        }
+                    }
+                    let _ = d.storage.upsert_live_wallpaper(&saved_lw);
+                    let _ = d.storage.mark_live_used(&saved_lw.id);
+                    if let Some(local) = local_p {
+                        let _ = d.storage.record_live_download(&LiveDownloadRecord {
+                            wallpaper_id: saved_lw.id.clone(),
+                            title: saved_lw.title.clone(),
+                            local_video_path: local.to_string_lossy().to_string(),
+                            local_thumbnail_path: saved_lw.thumbnail_url.clone(),
+                            file_size_bytes: saved_lw.file_size_bytes,
+                            created_at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|x| x.as_secs() as i64)
+                                .unwrap_or(0),
+                        });
+                    }
+                    d.reload();
+                    if ext_new {
+                        (d.on_toast)(
+                            "Live wallpaper started! Log out & back in once if GNOME Shell needs to activate the background extension.",
+                        );
+                    } else {
+                        let engine_name = d.live_mgr.active_backend().label();
+                        (d.on_toast)(&format!(
+                            "Applied live wallpaper '{}' via {}",
+                            lw_ui.title, engine_name
+                        ));
+                    }
                 }
-                self.reload();
-                if ext_new {
-                    (self.on_toast)(
-                        "Live wallpaper started! Log out & back in once if GNOME Shell needs to activate the new background extension.",
-                    );
-                } else {
-                    (self.on_toast)(&format!("Applied live wallpaper: {}", lw.title));
+                Err(e) => {
+                    d.refresh_status_badge();
+                    d.refresh_telemetry_async();
+                    (d.on_toast)(&format!("Could not apply live wallpaper: {e}"));
                 }
             }
-            Err(e) => {
-                (self.on_toast)(&format!("Could not apply live wallpaper: {e}"));
-            }
-        }
+        });
     }
 
     pub fn stop_active(&self) {
@@ -514,6 +816,7 @@ impl LiveWallpapersDashboard {
             .settings_store
             .update(Box::new(move |s: &mut crate::wallpaper::AppSettings| s.live_wallpaper = lw_set_clone));
         self.refresh_status_badge();
+        self.refresh_telemetry_async();
         (self.on_toast)("Live wallpaper stopped and previous static wallpaper restored.");
     }
 
@@ -596,10 +899,7 @@ impl LiveWallpapersDashboard {
         pic.set_can_shrink(true);
         pic.set_hexpand(true);
         pic.set_vexpand(true);
-        let thumb_p = PathBuf::from(&lw.thumbnail_url);
-        if thumb_p.is_file() {
-            pic.set_file(Some(&gio::File::for_path(&thumb_p)));
-        }
+        attach_live_thumbnail(&pic, lw, &self.paths, Some(&self.storage));
         overlay.set_child(Some(&pic));
 
         let top_pills = gtk4::Box::builder()
@@ -825,4 +1125,123 @@ impl LiveWallpapersDashboard {
 
         win.present();
     }
+}
+
+/// Attaches a local or remote live wallpaper thumbnail to `pic`, downloading remote URLs cleanly
+/// to the disk cache and automatically regenerating missing/corrupted local thumbnails on a worker thread.
+pub fn attach_live_thumbnail(
+    pic: &gtk4::Picture,
+    lw: &LiveWallpaper,
+    paths: &AppPaths,
+    storage: Option<&SqliteStorage>,
+) {
+    let raw_thumb = lw.thumbnail_url.trim().to_string();
+    if raw_thumb.starts_with("https://") || raw_thumb.starts_with("http://") {
+        let key = sha256_hex(raw_thumb.as_bytes());
+        let cached = paths.thumb_cache_dir.join(format!("live_{key}.jpg"));
+        if is_valid_thumbnail_file(&cached) {
+            pic.set_file(Some(&gio::File::for_path(&cached)));
+            return;
+        }
+        let pic_weak = pic.downgrade();
+        let url_c = raw_thumb;
+        let cached_c = cached;
+        let (tx, rx) = async_channel::bounded::<Option<PathBuf>>(1);
+        std::thread::Builder::new()
+            .name("wallex-live-thumb-dl".into())
+            .spawn(move || {
+                let res = (|| -> Option<PathBuf> {
+                    let mut resp = shared_http_agent()
+                        .get(&url_c)
+                        .config()
+                        .timeout_global(Some(Duration::from_secs(20)))
+                        .build()
+                        .call()
+                        .ok()?;
+                    if !(200..300).contains(&resp.status().as_u16()) {
+                        return None;
+                    }
+                    let mut bytes = Vec::new();
+                    use std::io::Read;
+                    resp.body_mut().as_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    if img.width() == 0 || img.height() == 0 {
+                        return None;
+                    }
+                    let tmp = cached_c.with_extension("part.jpg");
+                    if let Some(p) = cached_c.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let rgb = img.to_rgb8();
+                    let mut encoded = Vec::new();
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 90);
+                    enc.encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8).ok()?;
+                    std::fs::write(&tmp, &encoded).ok()?;
+                    std::fs::rename(&tmp, &cached_c).ok()?;
+                    Some(cached_c)
+                })();
+                let _ = tx.send_blocking(res);
+            })
+            .ok();
+        glib::spawn_future_local(async move {
+            if let Ok(Some(path)) = rx.recv().await {
+                if let Some(p) = pic_weak.upgrade() {
+                    p.set_file(Some(&gio::File::for_path(&path)));
+                }
+            }
+        });
+        return;
+    }
+
+    if !raw_thumb.is_empty() {
+        let local_thumb = PathBuf::from(&raw_thumb);
+        if is_valid_thumbnail_file(&local_thumb) {
+            pic.set_file(Some(&gio::File::for_path(&local_thumb)));
+            return;
+        }
+    }
+
+    // Attempt automatic repair from local video file if thumbnail was missing/corrupted
+    let live_dir = paths.data_dir.join("live_wallpapers");
+    let ext = if lw.video_format.eq_ignore_ascii_case("WEBM") { "webm" } else { "mp4" };
+    let local_video = if !lw.video_url.starts_with("http") && Path::new(&lw.video_url).is_file() {
+        Some(PathBuf::from(&lw.video_url))
+    } else {
+        let candidate = live_dir.join(format!("{}.{ext}", lw.id));
+        candidate.is_file().then_some(candidate)
+    };
+
+    let Some(video_path) = local_video else {
+        return;
+    };
+
+    let dest_thumb = live_dir.join(format!("{}_thumb.jpg", lw.id));
+    let pic_weak = pic.downgrade();
+    let lw_clone = lw.clone();
+    let storage_clone = storage.cloned();
+    let (tx, rx) = async_channel::bounded::<Option<PathBuf>>(1);
+    std::thread::Builder::new()
+        .name("wallex-live-thumb-gen".into())
+        .spawn(move || {
+            if generate_video_thumbnail(&video_path, &dest_thumb).is_ok()
+                && is_valid_thumbnail_file(&dest_thumb)
+            {
+                if let Some(st) = storage_clone {
+                    let mut fixed = lw_clone;
+                    fixed.thumbnail_url = dest_thumb.to_string_lossy().to_string();
+                    let _ = st.upsert_live_wallpaper(&fixed);
+                }
+                let _ = tx.send_blocking(Some(dest_thumb));
+            } else {
+                let _ = tx.send_blocking(None);
+            }
+        })
+        .ok();
+    glib::spawn_future_local(async move {
+        if let Ok(Some(path)) = rx.recv().await {
+            if let Some(p) = pic_weak.upgrade() {
+                p.set_file(Some(&gio::File::for_path(&path)));
+            }
+        }
+    });
 }

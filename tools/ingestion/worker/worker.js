@@ -25,6 +25,21 @@
 
 const MAX_FILE_BYTES = 35 * 1024 * 1024;
 const MAX_THUMB_BYTES = 5 * 1024 * 1024;
+const MAX_LIVE_VIDEO_BYTES = 100 * 1024 * 1024;
+const ALLOWED_UPLOAD_FOLDERS = new Set([
+  "/wallex/wallpapers",
+  "/wallex/thumbnails",
+  "/wallex/live-videos",
+  "/wallex/live-thumbnails",
+]);
+
+function appendImageKitTransform(url, tr) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  const normalized = raw.replace(/\?(tr=[^&#]+)/, "&$1");
+  if (/([?&])tr=/.test(normalized)) return normalized;
+  return `${normalized}${normalized.includes("?") ? "&" : "?"}tr=${tr}`;
+}
 
 function detectImageSignature(bytes) {
   if (!bytes || bytes.length < 12) return null;
@@ -62,7 +77,7 @@ function detectImageSignature(bytes) {
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
@@ -505,15 +520,28 @@ async function handleAdminUploadAuth(request, env) {
     }
   }
 
+  const requestedFolder = String(body.folder || "/wallex/wallpapers")
+    .trim()
+    .replace(/\/+$/, "") || "/wallex/wallpapers";
+  if (!ALLOWED_UPLOAD_FOLDERS.has(requestedFolder)) {
+    return jsonResponse({ error: "Unsupported upload folder" }, 400);
+  }
+  const maxBytesForFolder =
+    requestedFolder === "/wallex/live-videos"
+      ? MAX_LIVE_VIDEO_BYTES
+      : requestedFolder === "/wallex/thumbnails" || requestedFolder === "/wallex/live-thumbnails"
+        ? MAX_THUMB_BYTES
+        : MAX_FILE_BYTES;
+
   const sha256Hash = String(body.sha256_hash || "").trim().toLowerCase();
   const fileSizeBytes = Number.parseInt(String(body.file_size_bytes || "0"), 10) || 0;
-  if (fileSizeBytes < 0 || fileSizeBytes > MAX_FILE_BYTES) {
+  if (fileSizeBytes < 0 || fileSizeBytes > maxBytesForFolder) {
     return jsonResponse(
-      { error: `File size exceeds maximum limit (${MAX_FILE_BYTES} bytes)` },
+      { error: `File size exceeds maximum limit (${maxBytesForFolder} bytes)` },
       413
     );
   }
-  if (sha256Hash) {
+  if (requestedFolder === "/wallex/wallpapers" && sha256Hash) {
     if (!/^[0-9a-f]{64}$/.test(sha256Hash)) {
       return jsonResponse({ error: "Invalid sha256_hash format" }, 400);
     }
@@ -536,12 +564,12 @@ async function handleAdminUploadAuth(request, env) {
     duplicate: false,
     upload_url: "https://upload.imagekit.io/api/v1/files/upload",
     public_key: env.IMAGEKIT_PUBLIC_KEY,
-    folder: "/wallex/wallpapers",
+    folder: requestedFolder,
     use_unique_file_name: true,
     token,
     expire,
     signature,
-    max_file_bytes: MAX_FILE_BYTES,
+    max_file_bytes: maxBytesForFolder,
   });
 }
 
@@ -620,6 +648,11 @@ async function handleAdminUploadFinalize(request, env) {
     );
   }
 
+  const thumbFileId = String(body?.thumbnail_file_id || "").trim();
+  if (thumbFileId && !/^[a-zA-Z0-9_-]{6,128}$/.test(thumbFileId)) {
+    return jsonResponse({ error: "Invalid thumbnail_file_id" }, 400);
+  }
+
   // Content deduplication before inserting
   if (sha256Hash) {
     const existingByHash = await env.DB.prepare(
@@ -629,8 +662,43 @@ async function handleAdminUploadFinalize(request, env) {
       .first();
     if (existingByHash) {
       await deleteFromImageKit(env, fileId);
+      if (thumbFileId) await deleteFromImageKit(env, thumbFileId);
       return jsonResponse({ ok: true, duplicate: true, wallpaper: existingByHash }, 200);
     }
+  }
+
+  let thumbnailUrl = appendImageKitTransform(imageUrl, "w-640,c-at_max,f-webp,q-82");
+  let imagekitThumbnailId = "";
+  if (thumbFileId) {
+    const thumbLookup = await fetchImageKitFileDetails(env, thumbFileId);
+    if (thumbLookup.notFound || !thumbLookup.details) {
+      await deleteFromImageKit(env, fileId);
+      return jsonResponse({ error: "Uploaded thumbnail asset could not be verified in ImageKit" }, 422);
+    }
+    const td = thumbLookup.details;
+    const tUrl = String(td.url || "").trim();
+    const tPath = String(td.filePath || "").trim();
+    const tMime = String(td.mime || "").trim().toLowerCase();
+    const tw = Math.max(0, Number.parseInt(String(td.width || "0"), 10) || 0);
+    const th = Math.max(0, Number.parseInt(String(td.height || "0"), 10) || 0);
+    const tSize = Math.max(0, Number.parseInt(String(td.size || "0"), 10) || 0);
+    const thumbValid =
+      tUrl.startsWith("https://") &&
+      (!expectedPrefix || tUrl.startsWith(`${expectedPrefix}/`)) &&
+      (!tPath || tPath.startsWith("/wallex/thumbnails/")) &&
+      td.fileType === "image" &&
+      (!tMime || ALLOWED_IMAGE_MIMES.has(tMime)) &&
+      tw > 0 &&
+      th > 0 &&
+      tSize > 0 &&
+      tSize <= MAX_THUMB_BYTES;
+    if (!thumbValid) {
+      await deleteFromImageKit(env, fileId);
+      await deleteFromImageKit(env, thumbFileId);
+      return jsonResponse({ error: "Uploaded thumbnail failed validation" }, 415);
+    }
+    thumbnailUrl = tUrl;
+    imagekitThumbnailId = thumbFileId;
   }
 
   const collection = normalizeCollection(body?.collection);
@@ -647,7 +715,6 @@ async function handleAdminUploadFinalize(request, env) {
   const originalUrl = String(body?.original_url || "").trim().slice(0, 1024);
   const licenseStatus = String(body?.license_status || "requires_attribution_review").trim().slice(0, 64);
   const format = inferFormatFromDetails(details, body?.format);
-  const thumbnailUrl = `${imageUrl}?tr=w-640,c-at_max,f-webp,q-82`;
   const idSeed = sha256Hash || fileId.toLowerCase();
   const wallpaperId = `${slugify(title, "wall")}-${idSeed.slice(0, 10)}`;
   const nowIso = new Date().toISOString();
@@ -661,7 +728,7 @@ async function handleAdminUploadFinalize(request, env) {
     image_url: imageUrl,
     thumbnail_url: thumbnailUrl,
     imagekit_file_id: fileId,
-    imagekit_thumbnail_id: "",
+    imagekit_thumbnail_id: imagekitThumbnailId,
     width: ikWidth,
     height: ikHeight,
     format,
@@ -714,6 +781,7 @@ async function handleAdminUploadFinalize(request, env) {
     );
   } catch (err) {
     await deleteFromImageKit(env, fileId);
+    if (thumbFileId) await deleteFromImageKit(env, thumbFileId);
     return jsonResponse({ error: `Finalize failed cleanly with rollback: ${err.message}` }, 500);
   }
 }
@@ -809,7 +877,7 @@ async function handleAdminUpload(request, env) {
       "/wallex/wallpapers"
     );
 
-    let thumbnailUrl = `${origUpload.url}?tr=w-640,c-at_max,f-webp,q-82`;
+    let thumbnailUrl = appendImageKitTransform(origUpload.url, "w-640,c-at_max,f-webp,q-82");
     let thumbId = "";
 
     if (thumbFile && typeof thumbFile !== "string") {
@@ -920,6 +988,9 @@ async function handleAdminCreateLiveWallpaper(request, env) {
   const id = String(body.id || "").trim() || `live-${slugify(title, "video")}-${Date.now()}`;
   const description = String(body.description || "").trim().slice(0, 1000);
   const thumbnailUrl = String(body.thumbnail_url || "").trim().slice(0, 1024);
+  if (!thumbnailUrl.startsWith("https://")) {
+    return jsonResponse({ error: "A valid HTTPS thumbnail_url is required for live wallpapers" }, 400);
+  }
   const imagekitFileId = String(body.imagekit_file_id || "").trim().slice(0, 128);
   const imagekitThumbId = String(body.imagekit_thumbnail_id || "").trim().slice(0, 128);
   const categorySlug = slugify(body.category_slug || "abstract", "abstract").slice(0, 64);
@@ -944,7 +1015,15 @@ async function handleAdminCreateLiveWallpaper(request, env) {
       description = excluded.description,
       video_url = excluded.video_url,
       thumbnail_url = excluded.thumbnail_url,
+      imagekit_file_id = excluded.imagekit_file_id,
+      imagekit_thumbnail_id = excluded.imagekit_thumbnail_id,
       category_slug = excluded.category_slug,
+      duration_secs = excluded.duration_secs,
+      width = excluded.width,
+      height = excluded.height,
+      file_size_bytes = excluded.file_size_bytes,
+      video_format = excluded.video_format,
+      has_audio = excluded.has_audio,
       audio_allowed = excluded.audio_allowed,
       published = excluded.published`
   )
@@ -1102,6 +1181,37 @@ export default {
       if (request.method === "DELETE" && path.startsWith("/api/admin/live-wallpapers/")) {
         const id = decodeURIComponent(path.slice("/api/admin/live-wallpapers/".length));
         return handleAdminDeleteLiveWallpaper(request, env, id);
+      }
+      if (request.method === "POST" && path === "/api/admin/repair-thumbnails") {
+        if (!(await requireAdmin(request, env))) {
+          return jsonResponse({ error: "Unauthorized" }, 401);
+        }
+        const { results } = await env.DB.prepare(
+          "SELECT id, image_url, thumbnail_url FROM wallpapers"
+        ).all();
+        let fixed = 0;
+        const stmts = [];
+        for (const row of results || []) {
+          const curThumb = String(row.thumbnail_url || "").trim();
+          const imgUrl = String(row.image_url || "").trim();
+          if (!imgUrl) continue;
+          let desired = curThumb;
+          if (!curThumb) {
+            desired = appendImageKitTransform(imgUrl, "w-640,c-at_max,f-webp,q-82");
+          } else if (curThumb.includes("?tr=") && curThumb.indexOf("?") < curThumb.indexOf("?tr=")) {
+            desired = curThumb.replace("?tr=", "&tr=");
+          }
+          if (desired && desired !== curThumb) {
+            stmts.push(
+              env.DB.prepare("UPDATE wallpapers SET thumbnail_url = ? WHERE id = ?").bind(desired, row.id)
+            );
+            fixed += 1;
+          }
+        }
+        if (stmts.length > 0) {
+          await env.DB.batch(stmts);
+        }
+        return jsonResponse({ ok: true, repaired: fixed });
       }
       if (request.method === "POST" && path === "/api/admin/upload") {
         return handleAdminUpload(request, env);

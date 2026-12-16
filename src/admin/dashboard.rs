@@ -3,11 +3,11 @@ use crate::admin::live_panel::build_admin_live_wallpapers_panel;
 use crate::backend::{AdminApiService, CloudflareStackBlueprint, DEFAULT_WALLEX_API_URL};
 use crate::services::{
     collect_images_in_folder, create_remote_category, discover_source_categories,
-    inspect_local_image, parse_tags_input, start_source_import, start_upload_batch,
-    DesktopKeyring, ImportCancelHandle, RemoteCategoryOutcome, SecretString,
-    SourceDiscoveryResult, SourceImportEvent, SourceImportMode, SourceImportSpec,
-    UploadCollection, UploadEvent, UploadJobSpec, UploadStage, ValidatedLocalImage,
-    UPLOAD_CATEGORIES,
+    generate_static_thumbnail, inspect_local_image, parse_tags_input, start_source_import,
+    start_upload_batch, validate_and_normalize_thumbnail, DesktopKeyring, ImportCancelHandle,
+    RemoteCategoryOutcome, SecretString, SourceDiscoveryResult, SourceImportEvent,
+    SourceImportMode, SourceImportSpec, UploadCollection, UploadEvent, UploadJobSpec,
+    UploadStage, ValidatedLocalImage, UPLOAD_CATEGORIES,
 };
 use crate::storage::SqliteStorage;
 use crate::utils::diagnostics::format_bytes;
@@ -33,6 +33,7 @@ struct UploadQueueItem {
     image: ValidatedLocalImage,
     stage: UploadStage,
     title_override: Option<String>,
+    custom_thumbnail_path: Rc<RefCell<Option<PathBuf>>>,
     category_slug: String,
     tags: Vec<String>,
     collection: UploadCollection,
@@ -684,6 +685,67 @@ impl AdminConsoleWindow {
                 .spacing(12)
                 .build();
             row.add_css_class("surface-card");
+
+            let preview_pic = gtk4::Picture::new();
+            preview_pic.set_size_request(72, 44);
+            preview_pic.set_content_fit(gtk4::ContentFit::Cover);
+            let thumb_src = w.thumbnail_source().to_string();
+            if thumb_src.starts_with("https://") || thumb_src.starts_with("http://") {
+                let cache_file = self.paths.thumb_cache_dir.join(format!(
+                    "admin_{}.jpg",
+                    crate::utils::crypto::sha256_hex(thumb_src.as_bytes())
+                ));
+                if cache_file.is_file() {
+                    preview_pic.set_file(Some(&gio::File::for_path(&cache_file)));
+                } else {
+                    let pic_w = preview_pic.downgrade();
+                    let (tx, rx) = async_channel::bounded::<Option<PathBuf>>(1);
+                    std::thread::spawn(move || {
+                        let ok = (|| -> Option<PathBuf> {
+                            let mut resp = crate::utils::http::shared_http_agent()
+                                .get(&thumb_src)
+                                .config()
+                                .timeout_global(Some(std::time::Duration::from_secs(15)))
+                                .build()
+                                .call()
+                                .ok()?;
+                            if !(200..300).contains(&resp.status().as_u16()) {
+                                return None;
+                            }
+                            let mut bytes = Vec::new();
+                            std::io::Read::read_to_end(
+                                &mut std::io::Read::take(resp.body_mut().as_reader(), 6 * 1024 * 1024),
+                                &mut bytes,
+                            )
+                            .ok()?;
+                            let img = image::load_from_memory(&bytes).ok()?;
+                            let rgb = img.thumbnail(256, 256).to_rgb8();
+                            let mut out = Vec::new();
+                            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+                                .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                                .ok()?;
+                            let tmp = cache_file.with_extension("part.jpg");
+                            std::fs::write(&tmp, &out).ok()?;
+                            std::fs::rename(&tmp, &cache_file).ok()?;
+                            Some(cache_file)
+                        })();
+                        let _ = tx.send_blocking(ok);
+                    });
+                    glib::spawn_future_local(async move {
+                        if let Ok(Some(p)) = rx.recv().await {
+                            if let Some(pic) = pic_w.upgrade() {
+                                pic.set_file(Some(&gio::File::for_path(&p)));
+                            }
+                        }
+                    });
+                }
+            } else {
+                let thumb_path = self.paths.wallpaper_file(&thumb_src);
+                if thumb_path.is_file() {
+                    preview_pic.set_file(Some(&gio::File::for_path(&thumb_path)));
+                }
+            }
+            row.append(&preview_pic);
 
             let col = gtk4::Box::builder()
                 .orientation(gtk4::Orientation::Vertical)
@@ -2747,6 +2809,7 @@ fn collect_pending_jobs(state: &Rc<RefCell<UploadPanelState>>, failed_only: bool
             category_slug: form_cat.clone(),
             tags: form_tags.clone(),
             collection: form_coll,
+            custom_thumbnail_path: item.custom_thumbnail_path.borrow().clone(),
         });
     }
     out
@@ -2774,6 +2837,32 @@ fn build_queue_row(
         .spacing(8)
         .build();
 
+    let custom_thumb: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let preview_pic = gtk4::Picture::new();
+    preview_pic.set_size_request(56, 34);
+    preview_pic.set_content_fit(gtk4::ContentFit::Cover);
+    {
+        let src_p = image.path.clone();
+        let preview_tmp = std::env::temp_dir().join(format!(
+            "wallex_qthumb_{}_{}.jpg",
+            std::process::id(),
+            &item_id
+        ));
+        let (tx_t, rx_t) = async_channel::bounded::<Option<PathBuf>>(1);
+        std::thread::spawn(move || {
+            let ok = generate_static_thumbnail(&src_p, &preview_tmp, 256).is_ok();
+            let _ = tx_t.send_blocking(ok.then_some(preview_tmp));
+        });
+        let pic_weak = preview_pic.downgrade();
+        glib::spawn_future_local(async move {
+            if let Ok(Some(tp)) = rx_t.recv().await {
+                if let Some(p) = pic_weak.upgrade() {
+                    p.set_file(Some(&gio::File::for_path(&tp)));
+                }
+            }
+        });
+    }
+
     let dim_txt = if image.width > 0 && image.height > 0 {
         format!("{}×{}", image.width, image.height)
     } else {
@@ -2791,6 +2880,10 @@ fn build_queue_row(
     name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
     name_lbl.add_css_class("caption-heading");
 
+    let thumb_btn = gtk4::Button::with_label("Thumb...");
+    thumb_btn.add_css_class("pill-btn");
+    thumb_btn.set_tooltip_text(Some("Optional custom thumbnail override (auto-generated by default)"));
+
     let status_badge = gtk4::Label::new(Some("Queued"));
     status_badge.add_css_class("badge-chip");
 
@@ -2802,13 +2895,15 @@ fn build_queue_row(
     remove_btn.add_css_class("icon-pill-btn");
     remove_btn.set_tooltip_text(Some("Remove from upload queue"));
 
+    top.append(&preview_pic);
     top.append(&name_lbl);
+    top.append(&thumb_btn);
     top.append(&status_badge);
     top.append(&retry_btn);
     top.append(&remove_btn);
 
     let progress_bar = gtk4::ProgressBar::new();
-    let detail_lbl = gtk4::Label::new(Some("Ready to upload original image"));
+    let detail_lbl = gtk4::Label::new(Some("Auto thumbnail ready · Full original will upload cleanly"));
     detail_lbl.set_xalign(0.0);
     detail_lbl.set_wrap(true);
     detail_lbl.add_css_class("caption");
@@ -2817,6 +2912,60 @@ fn build_queue_row(
     row.append(&top);
     row.append(&progress_bar);
     row.append(&detail_lbl);
+
+    // Optional manual thumbnail override button
+    {
+        let ct = custom_thumb.clone();
+        let pic_c = preview_pic.clone();
+        let det_c = detail_lbl.clone();
+        let iid = item_id.clone();
+        thumb_btn.connect_clicked(move |btn| {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Images (PNG, JPG, WebP)"));
+            for pat in ["*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG", "*.webp", "*.WEBP"] {
+                filter.add_pattern(pat);
+            }
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            let dlg = gtk4::FileDialog::builder()
+                .title("Optional Custom Thumbnail")
+                .modal(true)
+                .filters(&filters)
+                .default_filter(&filter)
+                .build();
+            let win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let ct_i = ct.clone();
+            let pic_i = pic_c.clone();
+            let det_i = det_c.clone();
+            let iid_i = iid.clone();
+            let btn_i = btn.clone();
+            dlg.open(win.as_ref(), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(p) = file.path() {
+                        let tmp = std::env::temp_dir().join(format!(
+                            "wallex_qcustom_{}_{}.jpg",
+                            std::process::id(),
+                            iid_i
+                        ));
+                        match validate_and_normalize_thumbnail(&p, &tmp) {
+                            Ok((w, h)) => {
+                                *ct_i.borrow_mut() = Some(p.clone());
+                                pic_i.set_file(Some(&gio::File::for_path(&tmp)));
+                                btn_i.set_label("Custom Thumb ✓");
+                                det_i.set_text(&format!(
+                                    "Using custom thumbnail ({}×{})",
+                                    w, h
+                                ));
+                            }
+                            Err(e) => {
+                                det_i.set_text(&format!("Invalid thumbnail rejected: {e}"));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
 
     // Wire per-item Retry button
     {
@@ -2855,6 +3004,7 @@ fn build_queue_row(
                         category_slug: cat,
                         tags: tags_now,
                         collection: coll,
+                        custom_thumbnail_path: item.custom_thumbnail_path.borrow().clone(),
                     }
                 })
             };
@@ -2886,6 +3036,7 @@ fn build_queue_row(
         image,
         stage: UploadStage::Queued,
         title_override: None,
+        custom_thumbnail_path: custom_thumb,
         category_slug,
         tags,
         collection,

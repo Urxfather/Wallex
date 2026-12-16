@@ -4,8 +4,8 @@ use crate::utils::http::shared_http_agent;
 use crate::utils::color::SidebarPalette;
 use crate::wallpaper::{
     compare_wallpapers_newest_first, deduplicate_published_wallpapers,
-    reconcile_categories_with_wallpapers, CategoryInfo, DownloadRecord, MyMediaImportSummary,
-    Wallpaper,
+    reconcile_categories_with_wallpapers, CategoryInfo, DownloadRecord, LiveWallpaper,
+    MyMediaImportSummary, Wallpaper,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -62,6 +62,8 @@ struct RemoteWallpaper {
     #[serde(default)]
     category_name: String,
     image_url: String,
+    #[serde(default)]
+    thumbnail_url: String,
     #[serde(default)]
     width: u32,
     #[serde(default)]
@@ -202,6 +204,19 @@ impl CloudflareCatalogRepository {
                         if t.is_empty() { None } else { Some(t.to_string()) }
                     });
                     let is_viewed = viewed.contains(&w.id);
+                    let raw_thumb = w.thumbnail_url.trim();
+                    let normalized_thumb = if raw_thumb.is_empty() {
+                        None
+                    } else if raw_thumb.contains("?tr=")
+                        && raw_thumb
+                            .find('?')
+                            .map(|q| raw_thumb[q + 1..].contains("?tr="))
+                            .unwrap_or(false)
+                    {
+                        Some(raw_thumb.replace("?tr=", "&tr="))
+                    } else {
+                        Some(raw_thumb.to_string())
+                    };
                     Wallpaper {
                         id: w.id.clone(),
                         title: w.title,
@@ -229,6 +244,7 @@ impl CloudflareCatalogRepository {
                         content_hash: w.sha256_hash,
                         ingested_at,
                         is_viewed,
+                        thumbnail_url: normalized_thumb,
                     }
                 })
                 .collect();
@@ -499,6 +515,113 @@ impl WallpaperRepository for CloudflareCatalogRepository {
     }
 }
 
+fn de_bool_or_int<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        serde_json::Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        _ => false,
+    })
+}
+
+#[derive(Deserialize)]
+struct LiveWallpaperApiResponse {
+    #[serde(default)]
+    live_wallpapers: Vec<RemoteLiveWallpaper>,
+}
+
+#[derive(Deserialize)]
+struct RemoteLiveWallpaper {
+    id: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    video_url: String,
+    #[serde(default)]
+    thumbnail_url: String,
+    #[serde(default)]
+    category_slug: String,
+    #[serde(default)]
+    duration_secs: f64,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+    #[serde(default)]
+    file_size_bytes: u64,
+    #[serde(default)]
+    video_format: String,
+    #[serde(default, deserialize_with = "de_bool_or_int")]
+    has_audio: bool,
+    #[serde(default = "default_live_true", deserialize_with = "de_bool_or_int")]
+    audio_allowed: bool,
+    #[serde(default = "default_live_true", deserialize_with = "de_bool_or_int")]
+    published: bool,
+    #[serde(default)]
+    created_at: String,
+}
+
+fn default_live_true() -> bool {
+    true
+}
+
+/// Fetches published live wallpapers from Cloudflare Worker `GET /api/live-wallpapers`.
+pub fn fetch_remote_live_wallpapers(base_url: &str) -> Result<Vec<LiveWallpaper>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!("{base}/api/live-wallpapers");
+    let mut resp = shared_http_agent()
+        .get(&url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .call()
+        .map_err(|e| format!("Failed fetching remote live wallpapers: {e}"))?;
+    let parsed: LiveWallpaperApiResponse = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("Invalid remote live wallpaper JSON: {e}"))?;
+    Ok(parsed
+        .live_wallpapers
+        .into_iter()
+        .filter(|r| !r.id.is_empty() && !r.video_url.is_empty())
+        .map(|r| LiveWallpaper {
+            id: r.id,
+            title: r.title,
+            description: r.description,
+            video_url: r.video_url,
+            thumbnail_url: r.thumbnail_url,
+            category_slug: if r.category_slug.is_empty() {
+                "abstract".to_string()
+            } else {
+                r.category_slug
+            },
+            duration_secs: r.duration_secs,
+            width: r.width,
+            height: r.height,
+            file_size_bytes: r.file_size_bytes,
+            video_format: if r.video_format.is_empty() {
+                "MP4".to_string()
+            } else {
+                r.video_format
+            },
+            has_audio: r.has_audio,
+            audio_allowed: r.audio_allowed,
+            published: r.published,
+            is_favorite: false,
+            last_used_at: None,
+            created_at: r.created_at,
+            is_test_entry: false,
+        })
+        .collect())
+}
+
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 { let remainder = a % b; a = b; b = remainder; }
     a
@@ -589,6 +712,7 @@ mod tests {
                 content_hash: Some(format!("remotehash-{i}")),
                 ingested_at: Some("2026-12-07T06:00:00Z".into()),
                 is_viewed: false,
+                thumbnail_url: None,
             });
         }
         let mut dup_remote = remote_walls[0].clone();

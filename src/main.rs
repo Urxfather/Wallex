@@ -3,26 +3,55 @@ fn main() -> gtk4::glib::ExitCode {
     if let Some(cfg) = wallex::live::renderer::parse_renderer_args(&args) {
         return wallex::live::renderer::run_live_renderer(cfg);
     }
+    if args.iter().any(|a| a == "--login-sanitize") {
+        let paths = wallex::utils::paths::AppPaths::resolve();
+        let settings_store = wallex::storage::SettingsStore::load_or_create(
+            paths.settings_path.clone(),
+            paths.default_downloads_dir.display().to_string(),
+        );
+        let diag = wallex::utils::diagnostics::DiagnosticsLog::new();
+        let desktop_svc = wallex::services::DesktopWallpaperService::new(diag.clone());
+        let mgr = wallex::services::LivePlaybackManager::new(paths, desktop_svc, diag);
+        let mut s_mut = settings_store.get().live_wallpaper;
+        if mgr.sanitize_login_state(&mut s_mut) {
+            let s_clone = s_mut;
+            let _ = settings_store.update(Box::new(move |s: &mut wallex::wallpaper::AppSettings| {
+                s.live_wallpaper = s_clone;
+            }));
+        }
+        return gtk4::glib::ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--restore-live") {
         let paths = wallex::utils::paths::AppPaths::resolve();
         let settings_store = wallex::storage::SettingsStore::load_or_create(
             paths.settings_path.clone(),
             paths.default_downloads_dir.display().to_string(),
         );
-        let lw_settings = settings_store.get().live_wallpaper;
-        if let Some(active_id) = lw_settings.active_live_wallpaper_id.clone() {
-            if let Ok(storage) = wallex::storage::SqliteStorage::open(&paths.db_path) {
-                if let Ok(list) = storage.list_live_wallpapers(false) {
-                    if let Some(lw) = list.into_iter().find(|x| x.id == active_id) {
-                        let diag = wallex::utils::diagnostics::DiagnosticsLog::new();
-                        let desktop_svc = wallex::services::DesktopWallpaperService::new(diag.clone());
-                        let mgr = wallex::services::LivePlaybackManager::new(paths, desktop_svc, diag);
-                        let mut s_mut = lw_settings;
-                        let _ = mgr.apply_live_wallpaper(&lw, &mut s_mut);
-                    }
+        let diag = wallex::utils::diagnostics::DiagnosticsLog::new();
+        let desktop_svc = wallex::services::DesktopWallpaperService::new(diag.clone());
+        let mgr = wallex::services::LivePlaybackManager::new(paths.clone(), desktop_svc, diag);
+        let mut s_mut = settings_store.get().live_wallpaper;
+        match wallex::storage::SqliteStorage::open(&paths.db_path) {
+            Ok(storage) => {
+                if let Err(err) = mgr.execute_restore_on_login(&storage, &mut s_mut) {
+                    wallex::utils::diagnostics::trace_log(
+                        "LiveWallpaper",
+                        format!("--restore-live rolled back cleanly: {err}"),
+                    );
                 }
             }
+            Err(err) => {
+                wallex::utils::diagnostics::trace_log(
+                    "LiveWallpaper",
+                    format!("--restore-live DB open failed ({err}); sanitizing static state"),
+                );
+                let _ = mgr.sanitize_login_state(&mut s_mut);
+            }
         }
+        let s_clone = s_mut;
+        let _ = settings_store.update(Box::new(move |s: &mut wallex::wallpaper::AppSettings| {
+            s.live_wallpaper = s_clone;
+        }));
         return gtk4::glib::ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {

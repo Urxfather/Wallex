@@ -31,6 +31,7 @@ class MockWorkerState:
         self.last_file_name: str = ""
         self.last_file_bytes: bytes = b""
         self.last_file_mime: str = ""
+        self.uploaded_files: Dict[str, Tuple[str, str, bytes]] = {}
         self.response_status: int = 200
         self.response_body: Dict[str, Any] = {"ok": True, "id": "wp-test-123"}
 
@@ -58,6 +59,11 @@ def make_handler(state: MockWorkerState):
                 filename = part.get_filename()
                 payload = part.get_payload(decode=True) or b""
                 if filename:
+                    state.uploaded_files[name or filename] = (
+                        filename,
+                        part.get_content_type(),
+                        payload,
+                    )
                     state.last_file_name = filename
                     state.last_file_bytes = payload
                     state.last_file_mime = part.get_content_type()
@@ -233,6 +239,72 @@ class UploaderTests(unittest.TestCase):
                 timeout=(2, 2),
             )
         self.assertIn("Network connection failed", str(ctx.exception))
+
+    def test_auto_and_custom_thumbnail_generation_and_failure(self) -> None:
+        # Auto thumbnail preserves aspect ratio when none selected
+        info = uploader.validate_image_file(self.sample_png)
+        payload = uploader.UploadPayload(
+            image=info,
+            title="Sunset Peaks",
+            source_name="Local",
+            source_url="",
+            original_url="",
+            category_slug="landscape",
+            tags=[],
+        )
+        uploader.upload_wallpaper(
+            uploader.resolve_endpoint(self.base_url),
+            "tok-abc",
+            payload,
+            show_progress=False,
+        )
+        self.assertIn("thumbnail", self.state.uploaded_files)
+        t_name, t_mime, t_bytes = self.state.uploaded_files["thumbnail"]
+        self.assertTrue(t_name.endswith("_thumb.jpg"))
+        self.assertEqual(t_mime, "image/jpeg")
+        with Image.open(io.BytesIO(t_bytes)) as t_img:
+            self.assertEqual(t_img.size, (64, 36))
+
+        # Custom thumbnail override is respected
+        custom = self.tmp_path / "custom_thumb.png"
+        Image.new("RGB", (320, 180), color=(40, 180, 220)).save(custom, format="PNG")
+        payload_custom = uploader.UploadPayload(
+            image=info,
+            title="Custom",
+            source_name="Local",
+            source_url="",
+            original_url="",
+            category_slug="landscape",
+            tags=[],
+            thumbnail_path=custom,
+        )
+        uploader.upload_wallpaper(
+            uploader.resolve_endpoint(self.base_url),
+            "tok-abc",
+            payload_custom,
+            show_progress=False,
+        )
+        with Image.open(io.BytesIO(self.state.uploaded_files["thumbnail"][2])) as t_img2:
+            self.assertEqual(t_img2.size, (320, 180))
+
+        # Corrupt custom thumbnail raises clear error and aborts upload
+        payload_bad = uploader.UploadPayload(
+            image=info,
+            title="Bad Thumb",
+            source_name="Local",
+            source_url="",
+            original_url="",
+            category_slug="landscape",
+            tags=[],
+            thumbnail_path=self.corrupt_jpg,
+        )
+        with self.assertRaises(uploader.UploaderError):
+            uploader.upload_wallpaper(
+                uploader.resolve_endpoint(self.base_url),
+                "tok-abc",
+                payload_bad,
+                show_progress=False,
+            )
 
 
 if __name__ == "__main__":

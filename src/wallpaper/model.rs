@@ -31,6 +31,8 @@ pub struct Wallpaper {
     pub ingested_at: Option<String>,
     #[serde(default)]
     pub is_viewed: bool,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -68,6 +70,14 @@ impl Wallpaper {
             "community" => "Community",
             _ => "Curated",
         }
+    }
+
+    pub fn thumbnail_source(&self) -> &str {
+        self.thumbnail_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.filename)
     }
 
     pub fn is_new(&self) -> bool {
@@ -235,7 +245,7 @@ pub fn reconcile_categories_with_wallpapers(
             .collect();
         cat.wallpaper_count = matches.len();
         if cat.cover_filename.is_none() {
-            cat.cover_filename = matches.first().map(|w| w.filename.clone());
+            cat.cover_filename = matches.first().map(|w| w.thumbnail_source().to_string());
         }
     }
 }
@@ -892,6 +902,7 @@ mod tests {
             content_hash: None,
             ingested_at: ingested_at.map(str::to_string),
             is_viewed: false,
+            thumbnail_url: None,
         }
     }
 
