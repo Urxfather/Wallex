@@ -26,8 +26,20 @@ Download the package for your Linux distribution from [**GitHub Releases (v2.0.0
 | 📦 **RPM Package** | Fedora (`x86_64`) | [**`wallex-2.0.0-1.fc45.x86_64.rpm`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex-2.0.0-1.fc45.x86_64.rpm) |
 | 🚀 **AppImage** | Portable Linux (`x86_64`) | [**`Wallex-2.0.0-x86_64.AppImage`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/Wallex-2.0.0-x86_64.AppImage) |
 | 🐧 **DEB Package** | Debian / Ubuntu (`amd64`) | [**`wallex_2.0.0_amd64.deb`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex_2.0.0_amd64.deb) |
+| 🧊 **Flatpak (Flathub)** | Cross-Distro Linux (`x86_64`) | [**Manifest & Metadata (`io.wallex.Desktop`)**](packaging/flatpak/io.wallex.Desktop.yml) |
 
 ### Quick Install
+
+**Flatpak (Flathub — pending approval / local build):**
+```bash
+# Once published on Flathub:
+flatpak install flathub io.wallex.Desktop
+flatpak run io.wallex.Desktop
+
+# Or build locally from source:
+./scripts/build-flatpak.sh
+flatpak install --user dist/io.wallex.Desktop-2.0.0-x86_64.flatpak
+```
 
 **Fedora (RPM):**
 ```bash

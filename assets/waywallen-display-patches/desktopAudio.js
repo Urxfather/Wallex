@@ -237,6 +237,10 @@ export function defaultPolicyCacheDir() {
     return GLib.build_filenamev([GLib.get_user_cache_dir(), 'wallex']);
 }
 
+export function flatpakPolicyCacheDir() {
+    return GLib.build_filenamev([GLib.get_home_dir(), '.var', 'app', 'io.wallex.Desktop', 'cache', 'wallex']);
+}
+
 export function parsePolicyJson(rawText) {
     if (!rawText || typeof rawText !== 'string')
         return { active: false, allowAutoAudio: false, desktopOnlyAudio: true };
@@ -264,6 +268,7 @@ export class DesktopAudioController {
     constructor(options = {}) {
         this._env = options.env ?? {};
         this._cacheDir = options.cacheDir ?? defaultPolicyCacheDir();
+        this._extraCacheDirs = options.cacheDir ? [] : [flatpakPolicyCacheDir()];
         this._policyPath = GLib.build_filenamev([this._cacheDir, POLICY_FILENAME]);
         this._desktopAudioPath = GLib.build_filenamev([this._cacheDir, DESKTOP_AUDIO_FILENAME]);
         this._dbus = options.dbus ?? Gio.DBus.session ?? null;
@@ -275,8 +280,7 @@ export class DesktopAudioController {
         this._enabled = false;
         this._signals = [];
         this._windowSignals = new Map();
-        this._dirMonitor = null;
-        this._dirMonitorId = 0;
+        this._dirMonitors = [];
         this._mixerControl = null;
         this._mixerSignalId = 0;
         this._sink = null;
@@ -307,12 +311,11 @@ export class DesktopAudioController {
             try { this._sourceRemove(this._evalTimerId); } catch (_e) {}
             this._evalTimerId = 0;
         }
-        if (this._dirMonitor && this._dirMonitorId) {
-            try { this._dirMonitor.disconnect(this._dirMonitorId); } catch (_e) {}
-            try { this._dirMonitor.cancel?.(); } catch (_e) {}
+        for (const entry of this._dirMonitors) {
+            try { entry.mon?.disconnect(entry.id); } catch (_e) {}
+            try { entry.mon?.cancel?.(); } catch (_e) {}
         }
-        this._dirMonitor = null;
-        this._dirMonitorId = 0;
+        this._dirMonitors = [];
 
         if (this._dbusPropsSubId && this._dbus?.signal_unsubscribe) {
             try { this._dbus.signal_unsubscribe(this._dbusPropsSubId); } catch (_e) {}
@@ -426,21 +429,28 @@ export class DesktopAudioController {
     }
 
     _setupPolicyWatcher() {
-        try {
-            GLib.mkdir_with_parents(this._cacheDir, 0o755);
-            const dirFile = Gio.File.new_for_path(this._cacheDir);
-            this._dirMonitor = dirFile.monitor_directory(Gio.FileMonitorFlags.NONE, null);
-            this._dirMonitorId = this._dirMonitor.connect('changed', (_mon, file, _other, _eventType) => {
-                const base = file?.get_basename?.();
-                if (base && base !== POLICY_FILENAME)
-                    return;
-                const prevKey = `${this._policy.wallpaperId}:${this._policy.updatedAt}`;
-                this._loadPolicyFromDisk();
-                const nextKey = `${this._policy.wallpaperId}:${this._policy.updatedAt}`;
-                this._scheduleEvaluate('policy-file-changed', 10, prevKey !== nextKey);
-            });
-        } catch (e) {
-            console.warn(`[wallex-audio] Failed watching audio policy dir: ${e}`);
+        const dirs = [this._cacheDir, ...this._extraCacheDirs];
+        for (const dir of dirs) {
+            try {
+                if (dir === this._cacheDir)
+                    GLib.mkdir_with_parents(dir, 0o755);
+                else if (!GLib.file_test(dir, GLib.FileTest.IS_DIR))
+                    continue;
+                const dirFile = Gio.File.new_for_path(dir);
+                const mon = dirFile.monitor_directory(Gio.FileMonitorFlags.NONE, null);
+                const id = mon.connect('changed', (_mon, file, _other, _eventType) => {
+                    const base = file?.get_basename?.();
+                    if (base && base !== POLICY_FILENAME)
+                        return;
+                    const prevKey = `${this._policy.wallpaperId}:${this._policy.updatedAt}`;
+                    this._loadPolicyFromDisk();
+                    const nextKey = `${this._policy.wallpaperId}:${this._policy.updatedAt}`;
+                    this._scheduleEvaluate('policy-file-changed', 10, prevKey !== nextKey);
+                });
+                this._dirMonitors.push({ mon, id });
+            } catch (e) {
+                console.warn(`[wallex-audio] Failed watching audio policy dir ${dir}: ${e}`);
+            }
         }
     }
 
@@ -511,17 +521,24 @@ export class DesktopAudioController {
     }
 
     _loadPolicyFromDisk() {
-        try {
-            if (!GLib.file_test(this._policyPath, GLib.FileTest.EXISTS)) {
-                this._policy = { active: false, allowAutoAudio: false, desktopOnlyAudio: true, backend: 'waywallen' };
-                return;
-            }
-            const [ok, bytes] = GLib.file_get_contents(this._policyPath);
-            if (!ok)
-                return;
-            const raw = new TextDecoder().decode(bytes);
-            this._policy = parsePolicyJson(raw);
-        } catch (_e) {}
+        const candidates = [
+            this._policyPath,
+            ...this._extraCacheDirs.map(d => GLib.build_filenamev([d, POLICY_FILENAME])),
+        ];
+        let best = null;
+        for (const path of candidates) {
+            try {
+                if (!GLib.file_test(path, GLib.FileTest.EXISTS))
+                    continue;
+                const [ok, bytes] = GLib.file_get_contents(path);
+                if (!ok)
+                    continue;
+                const parsed = parsePolicyJson(new TextDecoder().decode(bytes));
+                if (!best || (parsed.updatedAt ?? 0) >= (best.updatedAt ?? 0))
+                    best = parsed;
+            } catch (_e) {}
+        }
+        this._policy = best ?? { active: false, allowAutoAudio: false, desktopOnlyAudio: true, backend: 'waywallen' };
     }
 
     _isSystemMuted() {

@@ -205,6 +205,21 @@ impl LivePlaybackManager {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
+        // Inside Flatpak, mirror audio policy to host ~/.cache/wallex/ so GNOME Shell sees it.
+        if crate::utils::paths::is_flatpak() {
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let host_dir = home.join(".cache/wallex");
+                let _ = std::fs::create_dir_all(&host_dir);
+                let host_path = host_dir.join("live_audio_policy.json");
+                let host_tmp = host_dir.join("live_audio_policy.json.tmp");
+                if std::fs::write(&host_tmp, raw.as_bytes()).is_ok() {
+                    if std::fs::rename(&host_tmp, &host_path).is_err() {
+                        let _ = std::fs::write(&host_path, raw.as_bytes());
+                        let _ = std::fs::remove_file(&host_tmp);
+                    }
+                }
+            }
+        }
     }
 
     pub fn live_storage_dir(&self) -> PathBuf {
@@ -245,7 +260,7 @@ impl LivePlaybackManager {
             newly_installed = true;
         }
 
-        let _ = Command::new("gnome-extensions")
+        let _ = crate::utils::paths::host_command("gnome-extensions")
             .args(["enable", EXTENSION_UUID])
             .output();
         Ok(newly_installed)

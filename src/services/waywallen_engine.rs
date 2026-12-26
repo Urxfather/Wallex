@@ -1,6 +1,9 @@
 use crate::utils::diagnostics::trace_log;
-use crate::utils::paths::AppPaths;
+use crate::utils::paths::{host_command, is_flatpak, AppPaths};
 use crate::wallpaper::{LiveWallpaper, LiveWallpaperSettings};
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -228,6 +231,24 @@ impl WaywallenEngine {
                 source: "system-path",
             });
         }
+        if is_flatpak() {
+            if let (Ok(out_w), Ok(out_s)) = (
+                host_command("which").arg("waywallen").output(),
+                host_command("which").arg("waywallen-switch").output(),
+            ) {
+                if out_w.status.success() && out_s.status.success() {
+                    let ww = PathBuf::from(String::from_utf8_lossy(&out_w.stdout).trim());
+                    let sw = PathBuf::from(String::from_utf8_lossy(&out_s.stdout).trim());
+                    return Some(WaywallenInstallation {
+                        renderer_bin: None,
+                        runtime_root: Self::infer_runtime_root(&ww),
+                        waywallen_bin: ww,
+                        switch_bin: sw,
+                        source: "host-path",
+                    });
+                }
+            }
+        }
 
         None
     }
@@ -289,7 +310,7 @@ impl WaywallenEngine {
     }
 
     fn run_switch(&self, inst: &WaywallenInstallation, args: &[&str]) -> Result<String, String> {
-        let mut cmd = Command::new(&inst.switch_bin);
+        let mut cmd = host_command(&inst.switch_bin.to_string_lossy());
         self.apply_runtime_env(&mut cmd, inst);
         cmd.arg("--json").args(args);
         let out = cmd
@@ -310,7 +331,37 @@ impl WaywallenEngine {
     }
 
     pub fn gnome_extension_state(uuid: &str) -> String {
-        let Ok(out) = Command::new("gnome-extensions")
+        if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+            if let Ok(ty) = glib::VariantTy::new("(a{sv})") {
+                if let Ok(res) = bus.call_sync(
+                    Some("org.gnome.Shell.Extensions"),
+                    "/org/gnome/Shell/Extensions",
+                    "org.gnome.Shell.Extensions",
+                    "GetExtensionInfo",
+                    Some(&glib::Variant::tuple_from_iter([uuid.to_variant()])),
+                    Some(ty),
+                    gio::DBusCallFlags::NONE,
+                    2000,
+                    gio::Cancellable::NONE,
+                ) {
+                    let info = glib::VariantDict::new(Some(&res.child_value(0)));
+                    if let Ok(Some(state)) = info.lookup::<f64>("state") {
+                        return match state as i32 {
+                            1 => "ACTIVE".to_string(),
+                            2 | 4 => "INITIALIZED".to_string(),
+                            3 => "ERROR".to_string(),
+                            5 => "OUT_OF_DATE".to_string(),
+                            6 => "DISABLED".to_string(),
+                            _ => "INSTALLED".to_string(),
+                        };
+                    }
+                    if !info.contains("uuid") {
+                        return "NOT_INSTALLED".to_string();
+                    }
+                }
+            }
+        }
+        let Ok(out) = host_command("gnome-extensions")
             .args(["info", uuid])
             .output()
         else {
@@ -355,9 +406,16 @@ impl WaywallenEngine {
     /// Disables Waywallen's GNOME Shell extension (`org.waywallen.gnome@waywallen.io`) so static
     /// GNOME wallpapers are never hidden behind its disconnected black fallback actor.
     pub fn disable_extension() {
-        let _ = Command::new("gnome-extensions")
-            .args(["disable", WAYWALLEN_EXTENSION_UUID])
-            .output();
+        if crate::services::DesktopWallpaperService::gnome_shell_extension_dbus(
+            "DisableExtension",
+            WAYWALLEN_EXTENSION_UUID,
+        )
+        .is_none()
+        {
+            let _ = host_command("gnome-extensions")
+                .args(["disable", WAYWALLEN_EXTENSION_UUID])
+                .output();
+        }
     }
 
     pub fn is_video_renderer_alive() -> bool {
@@ -483,16 +541,23 @@ impl WaywallenEngine {
     /// `wallex-live-wallpaper@wallex.io` extension is disabled so two engines never collide.
     pub fn ensure_extension_ready(&self) -> Result<(), String> {
         // Always disable legacy extension before using Waywallen to avoid dual background actors.
-        let _ = Command::new("gnome-extensions")
-            .args(["disable", LEGACY_EXTENSION_UUID])
-            .output();
+        if crate::services::DesktopWallpaperService::gnome_shell_extension_dbus(
+            "DisableExtension",
+            LEGACY_EXTENSION_UUID,
+        )
+        .is_none()
+        {
+            let _ = host_command("gnome-extensions")
+                .args(["disable", LEGACY_EXTENSION_UUID])
+                .output();
+        }
 
         let ext_dir = Self::home_dir()
             .join(".local/share/gnome-shell/extensions")
             .join(WAYWALLEN_EXTENSION_UUID);
         if !ext_dir.join("extension.js").is_file() {
             if let Some(zip) = self.find_extension_zip() {
-                let _ = Command::new("gnome-extensions")
+                let _ = host_command("gnome-extensions")
                     .args(["install", "--force", &zip.to_string_lossy()])
                     .output();
             }
@@ -513,9 +578,16 @@ impl WaywallenEngine {
             );
         }
 
-        let _ = Command::new("gnome-extensions")
-            .args(["enable", WAYWALLEN_EXTENSION_UUID])
-            .output();
+        if crate::services::DesktopWallpaperService::gnome_shell_extension_dbus(
+            "EnableExtension",
+            WAYWALLEN_EXTENSION_UUID,
+        )
+        .is_none()
+        {
+            let _ = host_command("gnome-extensions")
+                .args(["enable", WAYWALLEN_EXTENSION_UUID])
+                .output();
+        }
         Ok(())
     }
 
@@ -545,7 +617,7 @@ impl WaywallenEngine {
             .map_err(|e| format!("Cannot open Waywallen daemon log: {e}"))?;
         let err_file = log_file.try_clone().map_err(|e| e.to_string())?;
 
-        let mut cmd = Command::new(&inst.waywallen_bin);
+        let mut cmd = host_command(&inst.waywallen_bin.to_string_lossy());
         self.apply_runtime_env(&mut cmd, inst);
         if let Some(sid) = Self::resolve_graphical_session_id() {
             cmd.env("XDG_SESSION_ID", &sid);

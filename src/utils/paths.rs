@@ -1,5 +1,23 @@
 use directories::ProjectDirs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Returns `true` when Wallex is executing inside a Flatpak sandbox.
+pub fn is_flatpak() -> bool {
+    Path::new("/.flatpak-info").exists() || std::env::var_os("FLATPAK_ID").is_some()
+}
+
+/// Builds a `Command` that executes `program` on the host session when running inside Flatpak
+/// (`flatpak-spawn --host`), or directly when running natively.
+pub fn host_command(program: &str) -> Command {
+    if is_flatpak() {
+        let mut cmd = Command::new("flatpak-spawn");
+        cmd.arg("--host").arg(program);
+        cmd
+    } else {
+        Command::new(program)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -119,6 +137,7 @@ fn locate_assets_dir(data_dir: &Path) -> PathBuf {
     }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"));
     candidates.push(data_dir.join("assets"));
+    candidates.push(PathBuf::from("/app/share/wallex/assets"));
     candidates.push(PathBuf::from("/usr/share/wallex/assets"));
 
     for candidate in candidates {

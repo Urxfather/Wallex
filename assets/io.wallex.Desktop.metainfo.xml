@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.wallex.Desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Wallex</name>
+  <summary>Native Linux wallpaper studio</summary>
+  <developer id="io.github.urxfather">
+    <name>Wallex Contributors</name>
+  </developer>
+  <launchable type="desktop-id">io.wallex.Desktop.desktop</launchable>
+  <url type="homepage">https://github.com/Urxfather/Wallex</url>
+  <url type="bugtracker">https://github.com/Urxfather/Wallex/issues</url>
+  <url type="vcs-browser">https://github.com/Urxfather/Wallex</url>
+  <branding>
+    <color type="primary" scheme_preference="light">#3d70f0</color>
+    <color type="primary" scheme_preference="dark">#1b263b</color>
+  </branding>
+  <description>
+    <p>
+      Wallex is a fast, native Linux wallpaper studio built with Rust, GTK4, and Libadwaita.
+      Browse curated, community, and live 4K wallpapers, organize collections by theme, preview
+      artwork in full resolution, and apply backgrounds cleanly across GNOME and Linux desktops.
+    </p>
+    <ul>
+      <li>Explore, Categories, Community, Favorites, Downloads, and My Devices dashboards</li>
+      <li>Adaptive frosted-glass sidebar that tints dynamically from your wallpapers</li>
+      <li>Hardware-accelerated 4K Live Wallpapers (MP4 &amp; WebM) with smart GNOME desktop-only audio</li>
+      <li>Cloud catalog sync, direct uploads, bulk folder live uploads, and automatic preview thumbnails</li>
+      <li>Offline mode and configurable LRU disk cache management</li>
+    </ul>
+  </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Categories dashboard with organized theme collections</caption>
+      <image>https://raw.githubusercontent.com/Urxfather/Wallex/main/assets/screenshots/categories.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Live Wallpapers dashboard with audio and playback controls</caption>
+      <image>https://raw.githubusercontent.com/Urxfather/Wallex/main/assets/screenshots/live-wallpapers.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Community dashboard with local and shared wallpapers</caption>
+      <image>https://raw.githubusercontent.com/Urxfather/Wallex/main/assets/screenshots/community.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>My Devices dashboard for connected monitor management</caption>
+      <image>https://raw.githubusercontent.com/Urxfather/Wallex/main/assets/screenshots/my-devices.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="2.0.0" date="2026-12-26">
+      <url type="details">https://github.com/Urxfather/Wallex/releases/tag/v2.0.0</url>
+      <description>
+        <p>Wallex v2.0.0 — A Better Wallpaper Experience</p>
+        <ul>
+          <li>Newest-first live wallpaper ordering with 7-day New badges and instant post-publish refresh</li>
+          <li>Smart GNOME Desktop Audio that plays on the desktop and mutes over windows, Overview, Alt+Tab, and lock screens</li>
+          <li>Bulk live wallpaper folder upload, streaming progress/ETA, and automatic non-black thumbnail extraction</li>
+          <li>Refined Explore, Categories, Live Wallpapers, Community, and My Devices dashboards</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+</component>

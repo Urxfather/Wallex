@@ -34,9 +34,12 @@ tools/ingestion/*.sqlite*
 *.rpm
 *.deb
 *.AppImage
+*.flatpak
 rpmbuild/
 debbuild/
 appimagebuild/
+flatpakbuild/
+.flatpak-builder/
 dist/
 
 # OS / Editor metadata

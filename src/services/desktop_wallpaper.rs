@@ -1,12 +1,13 @@
 use crate::services::image_loader::{fetch_and_decode_remote_original, sanitize_url_for_error};
 use crate::utils::crypto::sha256_hex;
 use crate::utils::diagnostics::{trace_log, DiagnosticsLog};
+use crate::utils::paths::{host_command, is_flatpak};
 use crate::wallpaper::{DeviceInfo, WallpaperFitMode};
 use gtk4::gio;
+use gtk4::glib;
 use gtk4::prelude::*;
 use image::ImageFormat;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -43,22 +44,41 @@ impl DesktopWallpaperService {
     }
 
     pub fn current_gnome_wallpaper_path(&self) -> Option<PathBuf> {
-        if !Self::has_gnome_background_schema() {
-            return None;
+        if Self::has_gnome_background_schema() && !is_flatpak() {
+            let settings = gio::Settings::new("org.gnome.desktop.background");
+            let dark_uri = settings.string("picture-uri-dark");
+            let light_uri = settings.string("picture-uri");
+            let uri = if !dark_uri.is_empty() {
+                dark_uri
+            } else {
+                light_uri
+            };
+            if uri.is_empty() {
+                return None;
+            }
+            let file = gio::File::for_uri(uri.as_str());
+            return file.path();
         }
-        let settings = gio::Settings::new("org.gnome.desktop.background");
-        let dark_uri = settings.string("picture-uri-dark");
-        let light_uri = settings.string("picture-uri");
-        let uri = if !dark_uri.is_empty() {
-            dark_uri
-        } else {
-            light_uri
-        };
-        if uri.is_empty() {
-            return None;
+
+        for key in ["picture-uri-dark", "picture-uri"] {
+            if let Ok(out) = host_command("gsettings")
+                .args(["get", "org.gnome.desktop.background", key])
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .trim_matches('\'')
+                        .to_string();
+                    if !raw.is_empty() {
+                        if let Some(p) = gio::File::for_uri(&raw).path() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
         }
-        let file = gio::File::for_uri(uri.as_str());
-        file.path()
+        None
     }
 
     pub fn needs_apply_preparation(path: &Path) -> bool {
@@ -195,21 +215,86 @@ impl DesktopWallpaperService {
         Ok(std::fs::canonicalize(&apply_path).unwrap_or(apply_path))
     }
 
+    pub fn gnome_shell_extension_dbus(method: &str, uuid: &str) -> Option<bool> {
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+        let res = bus
+            .call_sync(
+                Some("org.gnome.Shell.Extensions"),
+                "/org/gnome/Shell/Extensions",
+                "org.gnome.Shell.Extensions",
+                method,
+                Some(&glib::Variant::tuple_from_iter([uuid.to_variant()])),
+                Some(glib::VariantTy::new("(b)").ok()?),
+                gio::DBusCallFlags::NONE,
+                3000,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        res.child_value(0).get::<bool>()
+    }
+
     /// Disables live-wallpaper GNOME extensions (`org.waywallen.gnome@waywallen.io` and legacy)
     /// before applying a static wallpaper so Waywallen's opaque black `LiveWallpaper` fallback actor
     /// never covers the GNOME desktop background when live playback is inactive.
     pub fn disable_live_extensions_for_static() {
-        if !Self::has_gnome_background_schema() {
+        if !is_flatpak() && !Self::has_gnome_background_schema() {
             return;
         }
         for uuid in [
             crate::services::waywallen_engine::WAYWALLEN_EXTENSION_UUID,
             crate::services::waywallen_engine::LEGACY_EXTENSION_UUID,
         ] {
-            let _ = Command::new("gnome-extensions")
-                .args(["disable", uuid])
-                .output();
+            if Self::gnome_shell_extension_dbus("DisableExtension", uuid).is_none() {
+                let _ = host_command("gnome-extensions")
+                    .args(["disable", uuid])
+                    .output();
+            }
         }
+    }
+
+    /// Applies a static wallpaper through `org.freedesktop.portal.Wallpaper.SetWallpaperFile`
+    /// so Flatpak builds set the host background natively across GNOME, KDE, and portal-enabled DEs.
+    fn apply_via_xdg_wallpaper_portal(&self, canonical: &Path) -> Result<String, String> {
+        let file = std::fs::File::open(canonical)
+            .map_err(|e| format!("Failed opening wallpaper for portal: {e}"))?;
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+            .map_err(|e| format!("Session D-Bus unavailable: {e}"))?;
+        let fd_list = gio::UnixFDList::new();
+        let idx = fd_list
+            .append(&file)
+            .map_err(|e| format!("Failed attaching wallpaper fd: {e}"))?;
+        let opts = glib::VariantDict::new(None);
+        opts.insert("show-preview", false);
+        opts.insert("set-on", "both");
+        let handle_var = unsafe {
+            <glib::Variant as glib::translate::FromGlibPtrNone<*mut glib::ffi::GVariant>>::from_glib_none(
+                glib::ffi::g_variant_new_handle(idx),
+            )
+        };
+        let params = glib::Variant::tuple_from_iter([
+            "".to_variant(),
+            handle_var,
+            opts.end(),
+        ]);
+        bus.call_with_unix_fd_list_sync(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Wallpaper",
+            "SetWallpaperFile",
+            Some(&params),
+            Some(glib::VariantTy::new("(o)").map_err(|e| e.to_string())?),
+            gio::DBusCallFlags::NONE,
+            10_000,
+            Some(&fd_list),
+            gio::Cancellable::NONE,
+        )
+        .map_err(|e| format!("XDG Wallpaper Portal failed: {e}"))?;
+        drop(file);
+        self.diag.record(
+            "DesktopWallpaper",
+            format!("Applied {} via XDG Desktop Wallpaper Portal", canonical.display()),
+        );
+        Ok("Applied via XDG Wallpaper Portal".to_string())
     }
 
     pub fn validate_local_static_image(image_path: &Path) -> Result<(PathBuf, u32, u32), String> {
@@ -255,8 +340,18 @@ impl DesktopWallpaperService {
 
         let desktop = Self::detect_desktop_session().to_ascii_lowercase();
 
+        // 0. Flatpak sandbox: prefer XDG Desktop Wallpaper Portal (works on GNOME, KDE, etc.)
+        if is_flatpak() {
+            if desktop.contains("gnome") || desktop.contains("ubuntu") || desktop.contains("budgie") {
+                Self::disable_live_extensions_for_static();
+            }
+            if let Ok(msg) = self.apply_via_xdg_wallpaper_portal(&canonical) {
+                return Ok(msg);
+            }
+        }
+
         // 1. Primary GNOME / Libadwaita native GIO Settings path
-        if Self::has_gnome_background_schema() && (desktop.contains("gnome") || desktop.contains("ubuntu") || desktop.contains("budgie")) {
+        if !is_flatpak() && Self::has_gnome_background_schema() && (desktop.contains("gnome") || desktop.contains("ubuntu") || desktop.contains("budgie")) {
             Self::disable_live_extensions_for_static();
 
             let settings = gio::Settings::new("org.gnome.desktop.background");
@@ -299,7 +394,7 @@ impl DesktopWallpaperService {
 
         // 2. KDE Plasma fallback
         if desktop.contains("kde") || desktop.contains("plasma") {
-            let status = Command::new("plasma-apply-wallpaperimage")
+            let status = host_command("plasma-apply-wallpaperimage")
                 .arg(&canonical)
                 .status()
                 .map_err(|e| format!("Failed launching plasma-apply-wallpaperimage: {e}"))?;
@@ -314,7 +409,7 @@ impl DesktopWallpaperService {
 
         // 3. Hyprland / Sway fallback
         if desktop.contains("hyprland") {
-            let status = Command::new("hyprctl")
+            let status = host_command("hyprctl")
                 .args(["hyprpaper", "wallpaper", &format!(",{}", canonical.display())])
                 .status()
                 .map_err(|e| format!("Failed running hyprctl hyprpaper: {e}"))?;
@@ -325,7 +420,7 @@ impl DesktopWallpaperService {
             return Err(format!("hyprctl hyprpaper exited with status {status}"));
         }
         if desktop.contains("sway") {
-            let status = Command::new("swaymsg")
+            let status = host_command("swaymsg")
                 .args(["output", "*", "bg", &canonical.display().to_string(), "fill"])
                 .status()
                 .map_err(|e| format!("Failed running swaymsg: {e}"))?;
@@ -334,6 +429,24 @@ impl DesktopWallpaperService {
                 return Ok("Applied via Sway background command".to_string());
             }
             return Err(format!("swaymsg exited with status {status}"));
+        }
+
+        // 4. Flatpak host gsettings fallback for GNOME / custom WMs
+        if is_flatpak() && (desktop.contains("gnome") || desktop.contains("ubuntu") || desktop.contains("budgie")) {
+            let _ = host_command("gsettings")
+                .args(["set", "org.gnome.desktop.background", "picture-uri", uri.as_str()])
+                .status();
+            if sync_dark_and_light {
+                let _ = host_command("gsettings")
+                    .args(["set", "org.gnome.desktop.background", "picture-uri-dark", uri.as_str()])
+                    .status();
+            }
+            let st = host_command("gsettings")
+                .args(["set", "org.gnome.desktop.background", "picture-options", fit_mode.gsettings_value()])
+                .status();
+            if st.map(|s| s.success()).unwrap_or(false) {
+                return Ok(format!("Applied via host GNOME gsettings ({})", fit_mode.label()));
+            }
         }
 
         // 4. Fallback to GNOME GSettings if schema exists even under custom WM
