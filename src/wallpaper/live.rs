@@ -240,9 +240,22 @@ pub struct LiveWallpaper {
     pub created_at: String,
     #[serde(default)]
     pub is_test_entry: bool,
+    #[serde(default)]
+    pub is_viewed: bool,
 }
 
 impl LiveWallpaper {
+    pub fn created_at_utc_secs(&self) -> Option<i64> {
+        crate::wallpaper::parse_timestamp_utc_secs(&self.created_at)
+    }
+
+    pub fn is_new(&self) -> bool {
+        if self.is_viewed || self.is_test_entry {
+            return false;
+        }
+        crate::wallpaper::is_within_last_7_days(&self.created_at)
+    }
+
     pub fn resolution_label(&self) -> String {
         if self.width > 0 && self.height > 0 {
             format!("{}×{}", self.width, self.height)
@@ -268,6 +281,82 @@ impl LiveWallpaper {
         } else {
             "Audio Available"
         }
+    }
+}
+
+pub fn compare_live_wallpapers_newest_first(
+    a: &LiveWallpaper,
+    b: &LiveWallpaper,
+) -> std::cmp::Ordering {
+    b.created_at_utc_secs()
+        .cmp(&a.created_at_utc_secs())
+        .then_with(|| b.created_at.cmp(&a.created_at))
+        .then_with(|| a.is_test_entry.cmp(&b.is_test_entry))
+        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_live(id: &str, created_at: &str, is_test_entry: bool) -> LiveWallpaper {
+        LiveWallpaper {
+            id: id.into(),
+            title: id.into(),
+            description: String::new(),
+            video_url: "/tmp/v.mp4".into(),
+            thumbnail_url: "/tmp/t.jpg".into(),
+            category_slug: "abstract".into(),
+            duration_secs: 8.0,
+            width: 3840,
+            height: 2160,
+            file_size_bytes: 10_000,
+            video_format: "MP4".into(),
+            has_audio: true,
+            audio_allowed: true,
+            published: true,
+            is_favorite: false,
+            last_used_at: None,
+            created_at: created_at.into(),
+            is_test_entry,
+            is_viewed: false,
+        }
+    }
+
+    #[test]
+    fn test_live_wallpaper_newest_first_sorting_and_new_badge() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let recent_epoch = (now - 30).to_string();
+        let older_iso = "2026-12-09T14:00:00Z";
+        let oldest_epoch = (now - 60 * 86_400).to_string();
+
+        let test_entry = stub_live("test-seed", older_iso, true);
+        let newest = stub_live("new-upload", &recent_epoch, false);
+        let stale = stub_live("stale-upload", &oldest_epoch, false);
+        let undated = stub_live("undated", "", false);
+
+        assert!(newest.is_new());
+        assert!(!test_entry.is_new());
+        assert!(!stale.is_new());
+        assert!(!undated.is_new());
+
+        let mut viewed_newest = newest.clone();
+        viewed_newest.is_viewed = true;
+        assert!(!viewed_newest.is_new());
+
+        let mut items = vec![
+            undated.clone(),
+            test_entry.clone(),
+            stale.clone(),
+            newest.clone(),
+        ];
+        items.sort_by(compare_live_wallpapers_newest_first);
+        let ids: Vec<&str> = items.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["new-upload", "test-seed", "stale-upload", "undated"]);
     }
 }
 

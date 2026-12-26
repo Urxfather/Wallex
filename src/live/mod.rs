@@ -1,6 +1,7 @@
 pub mod renderer;
 
 use crate::backend::cloudflare_catalog::{fetch_remote_live_wallpapers, DEFAULT_WALLEX_API_URL};
+use crate::components::MediaPreviewController;
 use crate::services::{
     generate_video_thumbnail, is_valid_thumbnail_file, DesktopKeyring, LiveEngineBackend,
     LivePlaybackManager, LivePlaybackState,
@@ -11,14 +12,12 @@ use crate::utils::diagnostics::{format_bytes, trace_log};
 use crate::utils::http::shared_http_agent;
 use crate::utils::paths::AppPaths;
 use crate::wallpaper::{
-    CategoryInfo, LiveAudioMode, LiveDownloadRecord, LiveEnginePreference, LivePlaybackQuality,
-    LiveWallpaper, WaywallenHwdec,
+    compare_live_wallpapers_newest_first, CategoryInfo, LiveAudioMode, LiveDownloadRecord,
+    LiveEnginePreference, LivePlaybackQuality, LiveWallpaper, WaywallenHwdec,
 };
-use adw::prelude::*;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -63,6 +62,7 @@ pub struct LiveWallpapersDashboard {
     live_mgr: LivePlaybackManager,
     paths: AppPaths,
     remote_sync_in_flight: Rc<Cell<bool>>,
+    preview_ctrl: MediaPreviewController,
     on_toast: Rc<dyn Fn(&str)>,
     on_count_changed: Rc<RefCell<Option<Rc<dyn Fn(usize)>>>>,
 }
@@ -137,7 +137,7 @@ impl LiveWallpapersDashboard {
         let audio_hint_lbl = gtk4::Label::new(Some(if cur.audio_mode == LiveAudioMode::WithoutAudio {
             "Silent mode active (default). Videos play without sound."
         } else {
-            "With Audio selected (used when video includes an audio track)."
+            "With Audio active (plays only on visible GNOME desktop; auto-mutes over apps/Overview)."
         }));
         audio_hint_lbl.set_xalign(0.0);
         audio_hint_lbl.set_hexpand(true);
@@ -296,6 +296,7 @@ impl LiveWallpapersDashboard {
             live_mgr,
             paths,
             remote_sync_in_flight: Rc::new(Cell::new(false)),
+            preview_ctrl: MediaPreviewController::new(),
             on_toast,
             on_count_changed: Rc::new(RefCell::new(None)),
         };
@@ -366,7 +367,7 @@ impl LiveWallpapersDashboard {
                     d.volume_scale
                         .set_sensitive(is_audio && !s.live_wallpaper.muted);
                     d.audio_hint_lbl.set_text(if is_audio {
-                        "With Audio selected (used when video includes an audio track)."
+                        "With Audio active (plays only on visible GNOME desktop; auto-mutes over apps/Overview)."
                     } else {
                         "Silent mode active (default). Videos play without sound."
                     });
@@ -534,10 +535,12 @@ impl LiveWallpapersDashboard {
 
     pub fn refresh_remote(&self) {
         self.remote_cache.borrow_mut().clear();
+        self.root.vadjustment().set_value(0.0);
         self.reload();
     }
 
     fn merge_with_remote(&self, local_all: Vec<LiveWallpaper>, remote: &[LiveWallpaper]) -> Vec<LiveWallpaper> {
+        let viewed_ids = self.storage.list_viewed_ids().unwrap_or_default();
         let mut local_by_id: HashMap<String, LiveWallpaper> =
             local_all.into_iter().map(|x| (x.id.clone(), x)).collect();
         let live_dir = self.paths.data_dir.join("live_wallpapers");
@@ -555,19 +558,23 @@ impl LiveWallpapersDashboard {
             if let Some(loc) = local_by_id.remove(&r.id) {
                 r.is_favorite = loc.is_favorite;
                 r.last_used_at = loc.last_used_at;
+                r.is_viewed = loc.is_viewed || viewed_ids.contains(&r.id);
                 if PathBuf::from(&loc.video_url).is_file() {
                     extra_dl.insert(r.id.clone());
                 }
                 if r.thumbnail_url.trim().is_empty() && !loc.thumbnail_url.trim().is_empty() {
                     r.thumbnail_url = loc.thumbnail_url;
                 }
+            } else {
+                r.is_viewed = viewed_ids.contains(&r.id);
             }
             if r.published {
                 merged.push(r);
             }
         }
-        for (id, loc) in local_by_id {
+        for (id, mut loc) in local_by_id {
             if !seen_ids.contains(&id) && loc.published {
+                loc.is_viewed |= viewed_ids.contains(&loc.id);
                 if PathBuf::from(&loc.video_url).is_file() {
                     extra_dl.insert(loc.id.clone());
                 }
@@ -577,6 +584,7 @@ impl LiveWallpapersDashboard {
         if !extra_dl.is_empty() {
             self.downloaded_ids.borrow_mut().extend(extra_dl);
         }
+        merged.sort_by(compare_live_wallpapers_newest_first);
         merged
     }
 
@@ -727,6 +735,7 @@ impl LiveWallpapersDashboard {
     }
 
     pub fn apply_wallpaper(&self, lw: &LiveWallpaper) {
+        let _ = self.storage.mark_wallpaper_viewed(&lw.id);
         self.status_badge.set_text(&format!("Starting: {}...", lw.title));
         let mut lw_settings = self.settings_store.get().live_wallpaper;
         let mgr = self.live_mgr.clone();
@@ -862,7 +871,13 @@ impl LiveWallpapersDashboard {
             .collect();
 
         if tab == LiveFilterTab::Recent {
-            filtered.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at));
+            filtered.sort_by(|a, b| {
+                b.last_used_at
+                    .cmp(&a.last_used_at)
+                    .then_with(|| compare_live_wallpapers_newest_first(a, b))
+            });
+        } else {
+            filtered.sort_by(compare_live_wallpapers_newest_first);
         }
 
         if filtered.is_empty() {
@@ -910,6 +925,11 @@ impl LiveWallpapersDashboard {
             .margin_top(8)
             .margin_start(8)
             .build();
+        if lw.is_new() {
+            let new_pill = gtk4::Label::new(Some("New"));
+            new_pill.add_css_class("badge-chip-new");
+            top_pills.append(&new_pill);
+        }
         let res_pill = gtk4::Label::new(Some(&lw.resolution_label()));
         res_pill.add_css_class("badge-chip");
         let dur_pill = gtk4::Label::new(Some(&lw.duration_label()));
@@ -1035,95 +1055,62 @@ impl LiveWallpapersDashboard {
         card
     }
 
-    pub fn open_video_preview(&self, lw: &LiveWallpaper) {
-        let local_video = match self.live_mgr.ensure_local_video(lw) {
-            Ok(p) => p,
-            Err(e) => {
-                (self.on_toast)(&format!("Preview unavailable: {e}"));
-                return;
+    pub fn mark_live_viewed(&self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let newly_marked = self.storage.mark_wallpaper_viewed(id).unwrap_or(false);
+        let mut ui_changed = false;
+        for lw in self.items.borrow_mut().iter_mut() {
+            if lw.id == id && !lw.is_viewed {
+                lw.is_viewed = true;
+                ui_changed = true;
             }
-        };
+        }
+        for lw in self.remote_cache.borrow_mut().iter_mut() {
+            if lw.id == id {
+                lw.is_viewed = true;
+            }
+        }
+        if newly_marked || ui_changed {
+            self.render_grid();
+        }
+    }
 
-        let win = adw::Window::builder()
-            .title(&format!("Live Preview — {}", lw.title))
-            .default_width(860)
-            .default_height(560)
-            .modal(true)
-            .build();
-        win.add_css_class("wallex-root");
-
-        let root = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(10)
-            .margin_top(12)
-            .margin_bottom(12)
-            .margin_start(14)
-            .margin_end(14)
-            .build();
-
-        let header = adw::HeaderBar::new();
-        let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&header);
-        toolbar.set_content(Some(&root));
-        win.set_content(Some(&toolbar));
-
-        let media = gtk4::MediaFile::for_file(&gio::File::for_path(&local_video));
-        media.set_loop(true);
+    pub fn open_video_preview(&self, lw: &LiveWallpaper) {
+        self.mark_live_viewed(&lw.id);
         let cur_set = self.settings_store.get().live_wallpaper;
         let muted = cur_set.effective_muted(lw.has_audio, lw.audio_allowed);
-        media.set_muted(muted);
-        media.set_volume(cur_set.effective_volume(lw.has_audio, lw.audio_allowed));
-        media.play();
-
-        let video = gtk4::Video::for_media_stream(Some(&media));
-        video.set_hexpand(true);
-        video.set_vexpand(true);
-        video.set_autoplay(true);
-        video.set_loop(true);
-        root.append(&video);
-
-        let info_row = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Horizontal)
-            .spacing(10)
-            .build();
-        let meta_lbl = gtk4::Label::new(Some(&format!(
+        let volume = cur_set.effective_volume(lw.has_audio, lw.audio_allowed);
+        let meta_text = format!(
             "{} · {} · {} · {} · {}",
             lw.resolution_label(),
             lw.duration_label(),
             format_bytes(lw.file_size_bytes),
             lw.video_format,
             lw.audio_badge_label()
-        )));
-        meta_lbl.set_xalign(0.0);
-        meta_lbl.set_hexpand(true);
-        meta_lbl.add_css_class("caption");
+        );
+        let parent = self
+            .root
+            .root()
+            .and_then(|r| r.downcast::<gtk4::Window>().ok());
+        let mgr = self.live_mgr.clone();
+        let lw_bg = lw.clone();
+        let d_apply = self.clone();
+        let lw_apply = lw.clone();
 
-        let apply_btn = gtk4::Button::with_label("Apply Live Wallpaper");
-        apply_btn.add_css_class("pill-accent");
-        let close_btn = gtk4::Button::with_label("Close");
-        close_btn.add_css_class("pill-btn");
-
-        info_row.append(&meta_lbl);
-        info_row.append(&apply_btn);
-        info_row.append(&close_btn);
-        root.append(&info_row);
-
-        let m_close = media.clone();
-        win.connect_close_request(move |_| {
-            m_close.pause();
-            glib::Propagation::Proceed
-        });
-        let w_c = win.clone();
-        close_btn.connect_clicked(move |_| w_c.close());
-        let d_a = self.clone();
-        let lw_a = lw.clone();
-        let w_a = win.clone();
-        apply_btn.connect_clicked(move |_| {
-            w_a.close();
-            d_a.apply_wallpaper(&lw_a);
-        });
-
-        win.present();
+        self.preview_ctrl.open_live_preview(
+            parent.as_ref(),
+            &format!("Live Preview — {}", lw.title),
+            &meta_text,
+            lw.width,
+            lw.height,
+            muted,
+            volume,
+            self.paths.cache_dir.clone(),
+            Box::new(move || mgr.ensure_local_video(&lw_bg)),
+            Some(Rc::new(move || d_apply.apply_wallpaper(&lw_apply))),
+        );
     }
 }
 

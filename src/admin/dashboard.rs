@@ -1,13 +1,15 @@
 use crate::admin::auth::build_admin_auth_gate;
 use crate::admin::live_panel::build_admin_live_wallpapers_panel;
 use crate::backend::{AdminApiService, CloudflareStackBlueprint, DEFAULT_WALLEX_API_URL};
+use crate::components::MediaPreviewController;
 use crate::services::{
     collect_images_in_folder, create_remote_category, discover_source_categories,
-    generate_static_thumbnail, inspect_local_image, parse_tags_input, start_source_import,
-    start_upload_batch, validate_and_normalize_thumbnail, DesktopKeyring, ImportCancelHandle,
-    RemoteCategoryOutcome, SecretString, SourceDiscoveryResult, SourceImportEvent,
-    SourceImportMode, SourceImportSpec, UploadCollection, UploadEvent, UploadJobSpec,
-    UploadStage, ValidatedLocalImage, UPLOAD_CATEGORIES,
+    format_eta_secs, format_speed_mbps, generate_static_thumbnail, inspect_local_image,
+    parse_tags_input, start_source_import, start_upload_batch_cancellable,
+    validate_and_normalize_thumbnail, DesktopKeyring, ImportCancelHandle, RemoteCategoryOutcome,
+    SecretString, SourceDiscoveryResult, SourceImportEvent, SourceImportMode, SourceImportSpec,
+    StaticUploadCheckpoint, UploadCollection, UploadEvent, UploadJobSpec, UploadStage,
+    ValidatedLocalImage, UPLOAD_CATEGORIES,
 };
 use crate::storage::SqliteStorage;
 use crate::utils::diagnostics::format_bytes;
@@ -25,6 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -38,6 +41,7 @@ struct UploadQueueItem {
     tags: Vec<String>,
     collection: UploadCollection,
     fraction: f64,
+    checkpoint: StaticUploadCheckpoint,
     row: gtk4::Box,
     progress_bar: gtk4::ProgressBar,
     status_badge: gtk4::Label,
@@ -49,6 +53,7 @@ struct UploadQueueItem {
 struct UploadPanelState {
     next_id: u64,
     uploading: bool,
+    cancel_flag: Option<Arc<AtomicBool>>,
     items: Vec<UploadQueueItem>,
     queue_box: gtk4::Box,
     overall_bar: gtk4::ProgressBar,
@@ -60,10 +65,13 @@ struct UploadPanelState {
     collection_dd: gtk4::DropDown,
     tags_entry: gtk4::Entry,
     upload_btn: gtk4::Button,
+    cancel_btn: gtk4::Button,
     retry_failed_btn: gtk4::Button,
     clear_btn: gtk4::Button,
     select_files_btn: gtk4::Button,
     select_folder_btn: gtk4::Button,
+    preview_ctrl: MediaPreviewController,
+    cache_dir: PathBuf,
 }
 
 #[derive(Clone)]
@@ -77,6 +85,7 @@ pub struct AdminConsoleWindow {
     console_box: gtk4::Box,
     dynamic_categories: Rc<RefCell<Vec<(String, String)>>>,
     upload_category_dd: Rc<RefCell<Option<gtk4::DropDown>>>,
+    preview_ctrl: MediaPreviewController,
     on_catalog_mutated: Rc<dyn Fn()>,
     on_cloud_uploaded: Rc<dyn Fn()>,
 }
@@ -116,6 +125,14 @@ impl AdminConsoleWindow {
             .iter()
             .map(|(s, n)| ((*s).to_string(), (*n).to_string()))
             .collect();
+        let preview_ctrl = MediaPreviewController::new();
+        {
+            let pc_close = preview_ctrl.clone();
+            window.connect_close_request(move |_| {
+                pc_close.close_existing();
+                glib::Propagation::Proceed
+            });
+        }
         let console = Self {
             window,
             admin_api,
@@ -126,6 +143,7 @@ impl AdminConsoleWindow {
             console_box,
             dynamic_categories: Rc::new(RefCell::new(default_cats)),
             upload_category_dd: Rc::new(RefCell::new(None)),
+            preview_ctrl,
             on_catalog_mutated,
             on_cloud_uploaded,
         };
@@ -252,6 +270,7 @@ impl AdminConsoleWindow {
             self.storage.clone(),
             self.paths.clone(),
             self.dynamic_categories.clone(),
+            self.preview_ctrl.clone(),
             self.on_catalog_mutated.clone(),
         );
         live_box.append(&live_panel);
@@ -689,6 +708,8 @@ impl AdminConsoleWindow {
             let preview_pic = gtk4::Picture::new();
             preview_pic.set_size_request(72, 44);
             preview_pic.set_content_fit(gtk4::ContentFit::Cover);
+            preview_pic.set_cursor_from_name(Some("pointer"));
+            preview_pic.set_tooltip_text(Some("Click to preview static wallpaper"));
             let thumb_src = w.thumbnail_source().to_string();
             if thumb_src.starts_with("https://") || thumb_src.starts_with("http://") {
                 let cache_file = self.paths.thumb_cache_dir.join(format!(
@@ -824,6 +845,38 @@ impl AdminConsoleWindow {
             });
 
             row.append(&col);
+            let preview_btn = gtk4::Button::with_label("Preview");
+            preview_btn.add_css_class("pill-btn");
+            preview_btn.set_tooltip_text(Some("Preview static wallpaper"));
+            {
+                let pc = self.preview_ctrl.clone();
+                let title_p = w.title.clone();
+                let full_src = if w.filename.starts_with("https://") || w.filename.starts_with("http://") {
+                    w.filename.clone()
+                } else {
+                    self.paths.wallpaper_file(&w.filename).to_string_lossy().to_string()
+                };
+                let cache_p = self.paths.thumb_cache_dir.clone();
+                let w_dim = w.width;
+                let h_dim = w.height;
+                let win_parent = self.window.clone();
+                let open_static = Rc::new(move || {
+                    pc.open_static_preview(
+                        Some(win_parent.upcast_ref()),
+                        &format!("Admin Preview — {title_p}"),
+                        &full_src,
+                        &cache_p,
+                        w_dim,
+                        h_dim,
+                    );
+                });
+                let open_click = open_static.clone();
+                preview_btn.connect_clicked(move |_| open_static());
+                let click = gtk4::GestureClick::new();
+                click.connect_released(move |_, _, _, _| open_click());
+                preview_pic.add_controller(click);
+            }
+            row.append(&preview_btn);
             row.append(&pub_lbl);
             row.append(&sw);
             row.append(&del_btn);
@@ -962,6 +1015,9 @@ impl AdminConsoleWindow {
         let upload_btn = gtk4::Button::with_label("Upload Queue");
         upload_btn.add_css_class("pill-accent");
         upload_btn.set_sensitive(false);
+        let cancel_btn = gtk4::Button::with_label("Cancel");
+        cancel_btn.add_css_class("pill-btn");
+        cancel_btn.set_visible(false);
         let retry_failed_btn = gtk4::Button::with_label("Retry Failed");
         retry_failed_btn.add_css_class("pill-btn");
         retry_failed_btn.set_sensitive(false);
@@ -973,6 +1029,7 @@ impl AdminConsoleWindow {
         picker_row.append(&clear_btn);
         picker_row.append(&spacer);
         picker_row.append(&retry_failed_btn);
+        picker_row.append(&cancel_btn);
         picker_row.append(&upload_btn);
         picker_row.append(&refresh_btn);
         card.append(&picker_row);
@@ -1017,7 +1074,7 @@ impl AdminConsoleWindow {
         card.append(&tags_entry);
 
         // Overall Progress
-        let overall_bar = gtk4::ProgressBar::new();
+        let overall_bar = gtk4::ProgressBar::builder().show_text(true).build();
         let overall_lbl = gtk4::Label::new(Some(
             "Select image files or a folder. Up to 3 originals upload directly in parallel with full quality preserved.",
         ));
@@ -1039,6 +1096,7 @@ impl AdminConsoleWindow {
         let state = Rc::new(RefCell::new(UploadPanelState {
             next_id: 1,
             uploading: false,
+            cancel_flag: None,
             items: Vec::new(),
             queue_box,
             overall_bar,
@@ -1050,10 +1108,13 @@ impl AdminConsoleWindow {
             collection_dd,
             tags_entry,
             upload_btn: upload_btn.clone(),
+            cancel_btn: cancel_btn.clone(),
             retry_failed_btn: retry_failed_btn.clone(),
             clear_btn: clear_btn.clone(),
             select_files_btn: select_files_btn.clone(),
             select_folder_btn: select_folder_btn.clone(),
+            preview_ctrl: self.preview_ctrl.clone(),
+            cache_dir: self.paths.thumb_cache_dir.clone(),
         }));
 
         // Wire Keyring Save / Clear
@@ -1170,10 +1231,13 @@ impl AdminConsoleWindow {
                 }
 
                 let total_jobs = jobs.len();
+                let total_batch_bytes: u64 = jobs.iter().map(|j| j.image.size_bytes).sum();
                 let target_ids: HashSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
+                let cancel_flag = Arc::new(AtomicBool::new(false));
                 {
                     let mut guard = st.borrow_mut();
                     guard.uploading = true;
+                    guard.cancel_flag = Some(cancel_flag.clone());
                     for item in guard.items.iter_mut() {
                         if target_ids.contains(&item.id) {
                             item.stage = UploadStage::Queued;
@@ -1189,18 +1253,25 @@ impl AdminConsoleWindow {
                     }
                     sync_upload_buttons(&guard);
                     guard.overall_bar.set_fraction(0.02);
+                    guard.overall_bar.set_text(Some("Starting upload batch..."));
                     guard.overall_lbl.set_text(&format!(
-                        "Uploading {total_jobs} file{} directly to ImageKit (max 3 concurrent)...",
-                        if total_jobs == 1 { "" } else { "s" }
+                        "Uploading {total_jobs} file{} ({}) directly to ImageKit (max 3 concurrent)...",
+                        if total_jobs == 1 { "" } else { "s" },
+                        format_bytes(total_batch_bytes)
                     ));
                 }
 
-                let rx = start_upload_batch(api_url, token, jobs);
+                let rx = start_upload_batch_cancellable(
+                    api_url,
+                    token,
+                    jobs,
+                    Some(cancel_flag.clone()),
+                );
                 let st_ev = st.clone();
                 let on_cloud_done = on_cloud.clone();
                 let done_count = Rc::new(Cell::new(0usize));
                 let total_f = total_jobs as f64;
-                let progress_map: Rc<RefCell<HashMap<String, f64>>> =
+                let progress_map: Rc<RefCell<HashMap<String, (f64, u64, f64)>>> =
                     Rc::new(RefCell::new(HashMap::new()));
 
                 glib::spawn_future_local(async move {
@@ -1212,23 +1283,51 @@ impl AdminConsoleWindow {
                                 fraction,
                                 bytes_sent,
                                 bytes_total,
+                                speed_bps,
+                                eta_secs,
                             } => {
-                                progress_map.borrow_mut().insert(job_id.clone(), fraction);
-                                let sum_frac: f64 = progress_map.borrow().values().sum();
+                                progress_map
+                                    .borrow_mut()
+                                    .insert(job_id.clone(), (fraction, bytes_sent, speed_bps));
+                                let (sum_frac, total_sent, total_speed) = {
+                                    let m = progress_map.borrow();
+                                    let sf: f64 = m.values().map(|v| v.0).sum();
+                                    let ts: u64 = m.values().map(|v| v.1).sum();
+                                    let spd: f64 = m.values().map(|v| v.2).sum();
+                                    (sf, ts, spd)
+                                };
+                                let overall_frac = (sum_frac / total_f).clamp(0.0, 0.99);
+                                let overall_pct = (overall_frac * 100.0).round() as u32;
+                                let remaining_bytes = total_batch_bytes.saturating_sub(total_sent);
+                                let batch_eta = if total_speed > 1024.0 {
+                                    Some((remaining_bytes as f64 / total_speed).ceil() as u64)
+                                } else {
+                                    None
+                                };
+
                                 let guard = st_ev.borrow();
-                                guard.overall_bar.set_fraction((sum_frac / total_f).clamp(0.0, 0.99));
+                                guard.overall_bar.set_fraction(overall_frac);
+                                guard.overall_bar.set_text(Some(&format!(
+                                    "{} / {} ({overall_pct}%) · {} · ETA {}",
+                                    format_bytes(total_sent.min(total_batch_bytes)),
+                                    format_bytes(total_batch_bytes),
+                                    format_speed_mbps(total_speed),
+                                    format_eta_secs(batch_eta)
+                                )));
                                 if let Some(item) = guard.items.iter().find(|i| i.id == job_id) {
                                     item.progress_bar.set_fraction(fraction.clamp(0.0, 1.0));
                                     let pct = (fraction * 100.0).round() as u32;
                                     match stage {
                                         UploadStage::Authenticating => {
                                             item.status_badge.set_text("Auth...");
-                                            item.detail_lbl.set_text("Requesting short-lived ImageKit auth from Worker");
+                                            item.detail_lbl.set_text("Checking duplicate & requesting ImageKit auth from Worker");
                                         }
                                         UploadStage::UploadingImageKit => {
-                                            item.status_badge.set_text(&format!("Uploading {pct}%"));
+                                            let spd_str = format_speed_mbps(speed_bps);
+                                            let eta_str = format_eta_secs(eta_secs);
+                                            item.status_badge.set_text(&format!("{pct}% · {spd_str}"));
                                             item.detail_lbl.set_text(&format!(
-                                                "Direct to ImageKit · {} / {}",
+                                                "Uploading · {} / {} ({pct}%) · {spd_str} · ETA {eta_str}",
                                                 format_bytes(bytes_sent),
                                                 format_bytes(bytes_total)
                                             ));
@@ -1241,14 +1340,27 @@ impl AdminConsoleWindow {
                                     }
                                 }
                             }
+                            UploadEvent::CheckpointUpdated { job_id, checkpoint } => {
+                                let mut guard = st_ev.borrow_mut();
+                                if let Some(item) = guard.items.iter_mut().find(|i| i.id == job_id) {
+                                    item.checkpoint = checkpoint;
+                                }
+                            }
                             UploadEvent::JobFinished { job_id, result } => {
                                 done_count.set(done_count.get() + 1);
-                                progress_map.borrow_mut().insert(job_id.clone(), 1.0);
+                                {
+                                    let mut m = progress_map.borrow_mut();
+                                    let prev_bytes = m.get(&job_id).map(|v| v.1).unwrap_or(0);
+                                    m.insert(job_id.clone(), (1.0, prev_bytes, 0.0));
+                                }
                                 let mut guard = st_ev.borrow_mut();
                                 if let Some(item) = guard.items.iter_mut().find(|i| i.id == job_id) {
                                     item.progress_bar.set_fraction(1.0);
                                     match result {
                                         Ok(ok) => {
+                                            if let Some(entry) = progress_map.borrow_mut().get_mut(&job_id) {
+                                                entry.1 = ok.bytes;
+                                            }
                                             item.stage = if ok.duplicate {
                                                 UploadStage::Duplicate
                                             } else {
@@ -1266,18 +1378,20 @@ impl AdminConsoleWindow {
                                             if ok.duplicate {
                                                 item.status_badge.set_text("Duplicate");
                                                 item.detail_lbl.set_text(&format!(
-                                                    "Already in D1 catalog ({}) · {:.2}s",
+                                                    "Already in D1 catalog ({}) · {:.2}s (skipped upload)",
                                                     ok.wallpaper_id,
                                                     ok.total_ms as f64 / 1000.0
                                                 ));
                                             } else {
                                                 item.status_badge.set_text("Uploaded");
                                                 item.detail_lbl.set_text(&format!(
-                                                    "Done in {:.2}s (auth {}ms · ImageKit {}ms ({:.2} MB/s) · D1 {}ms)",
+                                                    "Done in {:.2}s (thumb {}ms · auth {}ms · ImageKit {}ms ({:.2} MB/s) · thumbUp {}ms · D1 {}ms)",
                                                     ok.total_ms as f64 / 1000.0,
+                                                    ok.thumb_gen_ms,
                                                     ok.auth_ms,
                                                     ok.imagekit_ms,
                                                     mbps,
+                                                    ok.thumb_upload_ms,
                                                     ok.finalize_ms
                                                 ));
                                             }
@@ -1289,17 +1403,23 @@ impl AdminConsoleWindow {
                                             item.progress_bar.set_fraction(0.0);
                                             item.status_badge.remove_css_class("badge-chip-live");
                                             item.status_badge.add_css_class("badge-chip-demo");
-                                            item.status_badge.set_text("Failed");
+                                            let cancelled = err.message.to_ascii_lowercase().contains("cancel");
+                                            item.status_badge.set_text(if cancelled { "Cancelled" } else { "Failed" });
                                             item.detail_lbl.set_text(&format!(
-                                                "{} ({:.2}s)",
+                                                "{} ({:.2}s){}",
                                                 err.message,
-                                                err.elapsed_ms as f64 / 1000.0
+                                                err.elapsed_ms as f64 / 1000.0,
+                                                if item.checkpoint.uploaded_file_id.is_some() {
+                                                    " · Image saved for Retry"
+                                                } else {
+                                                    ""
+                                                }
                                             ));
                                             item.retry_btn.set_visible(true);
                                         }
                                     }
                                 }
-                                let sum_frac: f64 = progress_map.borrow().values().sum();
+                                let sum_frac: f64 = progress_map.borrow().values().map(|v| v.0).sum();
                                 guard.overall_bar.set_fraction((sum_frac / total_f).clamp(0.0, 1.0));
                                 guard.overall_lbl.set_text(&format!(
                                     "Processed {}/{} files...",
@@ -1314,12 +1434,30 @@ impl AdminConsoleWindow {
                                 wall_ms,
                             } => {
                                 let mut guard = st_ev.borrow_mut();
+                                let was_cancelled = guard
+                                    .cancel_flag
+                                    .as_ref()
+                                    .map(|c| c.load(Ordering::Relaxed))
+                                    .unwrap_or(false);
                                 guard.uploading = false;
-                                guard.overall_bar.set_fraction(1.0);
-                                guard.overall_lbl.set_text(&format!(
-                                    "Batch finished in {:.2}s: {succeeded} uploaded, {duplicates} duplicate, {failed} failed",
-                                    wall_ms as f64 / 1000.0
-                                ));
+                                guard.cancel_flag = None;
+                                guard.overall_bar.set_fraction(if was_cancelled { 0.0 } else { 1.0 });
+                                guard.overall_bar.set_text(Some(&if was_cancelled {
+                                    "Upload cancelled — retryable items preserved".to_string()
+                                } else {
+                                    format!("Completed in {:.2}s", wall_ms as f64 / 1000.0)
+                                }));
+                                guard.overall_lbl.set_text(&if was_cancelled {
+                                    format!(
+                                        "Batch cancelled after {:.2}s: {succeeded} uploaded, {duplicates} duplicate, {failed} paused/failed",
+                                        wall_ms as f64 / 1000.0
+                                    )
+                                } else {
+                                    format!(
+                                        "Batch finished in {:.2}s: {succeeded} uploaded, {duplicates} duplicate, {failed} failed",
+                                        wall_ms as f64 / 1000.0
+                                    )
+                                });
                                 for item in guard.items.iter() {
                                     item.remove_btn.set_sensitive(true);
                                 }
@@ -1359,14 +1497,33 @@ impl AdminConsoleWindow {
                 std::thread::Builder::new()
                     .name("wallex-upload-inspect".into())
                     .spawn(move || {
-                        let mut valid = Vec::new();
-                        let mut errors = Vec::new();
-                        for p in paths {
-                            match inspect_local_image(&p) {
-                                Ok(v) => valid.push(v),
-                                Err(e) => errors.push(e),
+                        let workers = paths.len().min(4).max(1);
+                        let queue = std::sync::Mutex::new(std::collections::VecDeque::from(paths));
+                        let valid_m = std::sync::Mutex::new(Vec::new());
+                        let err_m = std::sync::Mutex::new(Vec::new());
+                        std::thread::scope(|s| {
+                            for _ in 0..workers {
+                                s.spawn(|| loop {
+                                    let next = queue.lock().ok().and_then(|mut g| g.pop_front());
+                                    let Some(p) = next else { break };
+                                    match inspect_local_image(&p) {
+                                        Ok(v) => {
+                                            if let Ok(mut g) = valid_m.lock() {
+                                                g.push(v);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if let Ok(mut g) = err_m.lock() {
+                                                g.push(e);
+                                            }
+                                        }
+                                    }
+                                });
                             }
-                        }
+                        });
+                        let mut valid = valid_m.into_inner().unwrap_or_default();
+                        valid.sort_by(|a, b| a.path.cmp(&b.path));
+                        let errors = err_m.into_inner().unwrap_or_default();
                         let _ = tx.send_blocking((valid, errors));
                     })
                     .ok();
@@ -1541,6 +1698,21 @@ impl AdminConsoleWindow {
             upload_btn.connect_clicked(move |_| {
                 let jobs = collect_pending_jobs(&st_u, false);
                 launch(jobs);
+            });
+        }
+
+        // Cancel Upload button
+        {
+            let st_c = state.clone();
+            cancel_btn.connect_clicked(move |btn| {
+                let guard = st_c.borrow();
+                if let Some(flag) = guard.cancel_flag.as_ref() {
+                    flag.store(true, Ordering::Relaxed);
+                    btn.set_sensitive(false);
+                    guard
+                        .overall_lbl
+                        .set_text("Cancelling active upload(s)...");
+                }
             });
         }
 
@@ -2810,6 +2982,7 @@ fn collect_pending_jobs(state: &Rc<RefCell<UploadPanelState>>, failed_only: bool
             tags: form_tags.clone(),
             collection: form_coll,
             custom_thumbnail_path: item.custom_thumbnail_path.borrow().clone(),
+            checkpoint: item.checkpoint.clone(),
         });
     }
     out
@@ -2841,6 +3014,35 @@ fn build_queue_row(
     let preview_pic = gtk4::Picture::new();
     preview_pic.set_size_request(56, 34);
     preview_pic.set_content_fit(gtk4::ContentFit::Cover);
+    preview_pic.set_cursor_from_name(Some("pointer"));
+    preview_pic.set_tooltip_text(Some("Click to preview static image"));
+    {
+        let st_p = state_ref.clone();
+        let src_p = image.path.to_string_lossy().to_string();
+        let fname = image.file_name.clone();
+        let sw = image.width;
+        let sh = image.height;
+        let click = gtk4::GestureClick::new();
+        click.connect_released(move |gesture, _, _, _| {
+            let win = gesture
+                .widget()
+                .and_then(|w| w.root())
+                .and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let (pc, cache_d) = {
+                let st = st_p.borrow();
+                (st.preview_ctrl.clone(), st.cache_dir.clone())
+            };
+            pc.open_static_preview(
+                win.as_ref(),
+                &format!("Preview — {fname}"),
+                &src_p,
+                &cache_d,
+                sw,
+                sh,
+            );
+        });
+        preview_pic.add_controller(click);
+    }
     {
         let src_p = image.path.clone();
         let preview_tmp = std::env::temp_dir().join(format!(
@@ -2880,6 +3082,32 @@ fn build_queue_row(
     name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
     name_lbl.add_css_class("caption-heading");
 
+    let q_preview_btn = gtk4::Button::with_label("Preview");
+    q_preview_btn.add_css_class("pill-btn");
+    q_preview_btn.set_tooltip_text(Some("Preview static image"));
+    {
+        let st_p = state_ref.clone();
+        let src_p = image.path.to_string_lossy().to_string();
+        let fname = image.file_name.clone();
+        let sw = image.width;
+        let sh = image.height;
+        q_preview_btn.connect_clicked(move |btn| {
+            let win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let (pc, cache_d) = {
+                let st = st_p.borrow();
+                (st.preview_ctrl.clone(), st.cache_dir.clone())
+            };
+            pc.open_static_preview(
+                win.as_ref(),
+                &format!("Preview — {fname}"),
+                &src_p,
+                &cache_d,
+                sw,
+                sh,
+            );
+        });
+    }
+
     let thumb_btn = gtk4::Button::with_label("Thumb...");
     thumb_btn.add_css_class("pill-btn");
     thumb_btn.set_tooltip_text(Some("Optional custom thumbnail override (auto-generated by default)"));
@@ -2897,6 +3125,7 @@ fn build_queue_row(
 
     top.append(&preview_pic);
     top.append(&name_lbl);
+    top.append(&q_preview_btn);
     top.append(&thumb_btn);
     top.append(&status_badge);
     top.append(&retry_btn);
@@ -3005,6 +3234,7 @@ fn build_queue_row(
                         tags: tags_now,
                         collection: coll,
                         custom_thumbnail_path: item.custom_thumbnail_path.borrow().clone(),
+                        checkpoint: item.checkpoint.clone(),
                     }
                 })
             };
@@ -3041,6 +3271,7 @@ fn build_queue_row(
         tags,
         collection,
         fraction: 0.0,
+        checkpoint: StaticUploadCheckpoint::default(),
         row,
         progress_bar,
         status_badge,
@@ -3082,6 +3313,8 @@ fn sync_upload_buttons(state: &UploadPanelState) {
     state
         .upload_btn
         .set_sensitive(!state.uploading && pending > 0);
+    state.cancel_btn.set_visible(state.uploading);
+    state.cancel_btn.set_sensitive(state.uploading);
     state
         .retry_failed_btn
         .set_sensitive(!state.uploading && failed > 0);

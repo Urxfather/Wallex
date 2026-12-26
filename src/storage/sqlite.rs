@@ -1337,20 +1337,22 @@ impl SqliteStorage {
     pub fn list_live_wallpapers(&self, only_published: bool) -> Result<Vec<crate::wallpaper::LiveWallpaper>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let sql = if only_published {
-            "SELECT id, title, description, video_url, thumbnail_url, category_slug,
-                    duration_secs, width, height, file_size_bytes, video_format,
-                    has_audio, audio_allowed, published, is_favorite, last_used_at,
-                    created_at, is_test_entry
-             FROM live_wallpapers
-             WHERE published = 1
-             ORDER BY is_test_entry DESC, created_at DESC, rowid DESC"
+            "SELECT lw.id, lw.title, lw.description, lw.video_url, lw.thumbnail_url, lw.category_slug,
+                    lw.duration_secs, lw.width, lw.height, lw.file_size_bytes, lw.video_format,
+                    lw.has_audio, lw.audio_allowed, lw.published, lw.is_favorite, lw.last_used_at,
+                    lw.created_at, lw.is_test_entry,
+                    EXISTS(SELECT 1 FROM viewed_wallpapers vw WHERE vw.wallpaper_id = lw.id)
+             FROM live_wallpapers lw
+             WHERE lw.published = 1
+             ORDER BY lw.rowid DESC"
         } else {
-            "SELECT id, title, description, video_url, thumbnail_url, category_slug,
-                    duration_secs, width, height, file_size_bytes, video_format,
-                    has_audio, audio_allowed, published, is_favorite, last_used_at,
-                    created_at, is_test_entry
-             FROM live_wallpapers
-             ORDER BY is_test_entry DESC, created_at DESC, rowid DESC"
+            "SELECT lw.id, lw.title, lw.description, lw.video_url, lw.thumbnail_url, lw.category_slug,
+                    lw.duration_secs, lw.width, lw.height, lw.file_size_bytes, lw.video_format,
+                    lw.has_audio, lw.audio_allowed, lw.published, lw.is_favorite, lw.last_used_at,
+                    lw.created_at, lw.is_test_entry,
+                    EXISTS(SELECT 1 FROM viewed_wallpapers vw WHERE vw.wallpaper_id = lw.id)
+             FROM live_wallpapers lw
+             ORDER BY lw.rowid DESC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1374,6 +1376,7 @@ impl SqliteStorage {
                     last_used_at: r.get(15)?,
                     created_at: r.get(16)?,
                     is_test_entry: r.get::<_, i64>(17)? != 0,
+                    is_viewed: r.get::<_, i64>(18)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1381,6 +1384,7 @@ impl SqliteStorage {
         for row in rows.flatten() {
             out.push(row);
         }
+        out.sort_by(crate::wallpaper::compare_live_wallpapers_newest_first);
         Ok(out)
     }
 
@@ -1596,6 +1600,7 @@ impl SqliteStorage {
             last_used_at: None,
             created_at: "2026-12-09T14:00:00Z".to_string(),
             is_test_entry: true,
+            is_viewed: false,
         };
         self.upsert_live_wallpaper(&lw)?;
         self.record_live_download(&crate::wallpaper::LiveDownloadRecord {
@@ -1693,6 +1698,7 @@ mod tests {
             last_used_at: None,
             created_at: "2026-12-09T14:00:00Z".into(),
             is_test_entry: true,
+            is_viewed: false,
         };
         store.upsert_live_wallpaper(&lw).unwrap();
         assert_eq!(store.list_live_wallpapers(true).unwrap().len(), 1);
@@ -1704,6 +1710,64 @@ mod tests {
 
         assert!(store.delete_live_wallpaper("live-test-1").unwrap());
         assert_eq!(store.list_live_wallpapers(false).unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_live_wallpapers_sort_newest_first_and_mark_viewed() {
+        let dir = std::env::temp_dir().join(format!("wallex_live_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStorage::open(&dir.join("wallex.db")).expect("open sqlite");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let make_lw = |id: &str, created_at: &str, is_test_entry: bool| crate::wallpaper::LiveWallpaper {
+            id: id.into(),
+            title: id.into(),
+            description: String::new(),
+            video_url: "/tmp/v.mp4".into(),
+            thumbnail_url: "/tmp/t.jpg".into(),
+            category_slug: "abstract".into(),
+            duration_secs: 10.0,
+            width: 3840,
+            height: 2160,
+            file_size_bytes: 2048,
+            video_format: "MP4".into(),
+            has_audio: true,
+            audio_allowed: true,
+            published: true,
+            is_favorite: false,
+            last_used_at: None,
+            created_at: created_at.into(),
+            is_test_entry,
+            is_viewed: false,
+        };
+
+        store
+            .upsert_live_wallpaper(&make_lw("seed-test", "2026-12-09T14:00:00Z", true))
+            .unwrap();
+        store
+            .upsert_live_wallpaper(&make_lw("older-epoch", &(now - 3600).to_string(), false))
+            .unwrap();
+        store
+            .upsert_live_wallpaper(&make_lw("newest-epoch", &(now - 30).to_string(), false))
+            .unwrap();
+
+        let list = store.list_live_wallpapers(true).unwrap();
+        let ids: Vec<&str> = list.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec!["newest-epoch", "older-epoch", "seed-test"]);
+        assert!(list[0].is_new());
+        assert!(!list[2].is_new());
+
+        assert!(store.mark_wallpaper_viewed("newest-epoch").unwrap());
+        let list_after = store.list_live_wallpapers(true).unwrap();
+        assert!(list_after[0].is_viewed);
+        assert!(!list_after[0].is_new());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

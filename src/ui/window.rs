@@ -1205,7 +1205,7 @@ impl WallexWindow {
         }
 
         let w = self.clone();
-        glib::timeout_add_local(Duration::from_secs(2), move || {
+        glib::timeout_add_local(Duration::from_secs(12), move || {
             let _keep_subs = &dbus_subs;
             w.trigger_live_health_check_async();
             glib::ControlFlow::Continue

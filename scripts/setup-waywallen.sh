@@ -37,6 +37,7 @@ if [[ -d "${PATCH_DIR}" && -d "${EXT_DIR}" ]]; then
   cp -f "${PATCH_DIR}/gnomeShellOverride.js" "${EXT_DIR}/gnomeShellOverride.js"
   cp -f "${PATCH_DIR}/wallpaper.js" "${EXT_DIR}/wallpaper.js"
   cp -f "${PATCH_DIR}/windowManager.js" "${EXT_DIR}/windowManager.js"
+  cp -f "${PATCH_DIR}/pointerForwarder.js" "${EXT_DIR}/pointerForwarder.js"
   mkdir -p "${EXT_DIR}/renderer"
   cp -f "${PATCH_DIR}/renderer/renderer.js" "${EXT_DIR}/renderer/renderer.js"
   chmod +x "${EXT_DIR}/renderer/renderer.js"

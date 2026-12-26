@@ -124,6 +124,17 @@ pub fn run_live_renderer(cfg: RendererArgs) -> glib::ExitCode {
                     app_c.quit();
                     return glib::ControlFlow::Break;
                 }
+                if !mute {
+                    if let Some(desktop_state) = ctl.parent().map(|p| p.join("live_desktop_audio.json")) {
+                        if let Ok(raw_ds) = std::fs::read_to_string(desktop_state) {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_ds) {
+                                if val.get("muted").and_then(|v| v.as_bool()) == Some(true) {
+                                    mute = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 media_c.set_muted(mute);
                 media_c.set_volume(if mute { 0.0 } else { vol });
                 if pause && media_c.is_playing() {

@@ -130,6 +130,7 @@ fn phase2_real_audio_controls_and_stream_verification() {
         last_used_at: None,
         created_at: "2026-12-11T00:00:00Z".to_string(),
         is_test_entry: true,
+        is_viewed: false,
     };
 
     // 1A: Without Audio (Silent default)
@@ -218,6 +219,7 @@ fn phase2_renderer_crash_recovery_and_restore_live() {
         last_used_at: None,
         created_at: "2026-12-11T00:00:00Z".to_string(),
         is_test_entry: true,
+        is_viewed: false,
     };
 
     let mut settings = LiveWallpaperSettings::default();
@@ -348,6 +350,7 @@ fn phase3_bug1_unlock_recovery_reattaches_desktop_without_duplicates() {
         last_used_at: None,
         created_at: "2026-12-11T00:00:00Z".to_string(),
         is_test_entry: true,
+        is_viewed: false,
     };
 
     let mut settings = LiveWallpaperSettings::default();

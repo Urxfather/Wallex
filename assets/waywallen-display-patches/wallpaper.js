@@ -333,13 +333,20 @@ class LiveWallpaper extends St.Widget {
             } else {
                 this._cloneActor.opacity = 255;
                 // Blur my Shell static-blur containers use controlPosition: false and opacity: 0;
-                // apply initial scale immediately when parent already has monitor geometry.
-                if (this._backgroundActor?.width > 0 && renderer.width > 0) {
+                // apply initial scale immediately using actor geometry or monitor geometry fallback.
+                const targetW = this._backgroundActor?.width > 0
+                    ? this._backgroundActor.width
+                    : (Main.layoutManager.monitors?.[this._monitorIndex]?.width ?? 0);
+                const targetH = this._backgroundActor?.height > 0
+                    ? this._backgroundActor.height
+                    : (Main.layoutManager.monitors?.[this._monitorIndex]?.height ?? 0);
+                if (targetW > 0 && targetH > 0 && renderer.width > 0) {
                     this._cloneActor.set_position(0, 0);
                     this._cloneActor.set_scale(
-                        this._backgroundActor.width / renderer.width,
-                        this._backgroundActor.height / renderer.height);
+                        targetW / renderer.width,
+                        targetH / renderer.height);
                 }
+                this._backgroundActor?.queue_redraw?.();
             }
             this.queue_relayout?.();
             // Black out the gsettings placeholder behind us (see _dimBackdrop).

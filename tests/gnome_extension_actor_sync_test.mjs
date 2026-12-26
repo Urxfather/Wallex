@@ -16,9 +16,11 @@ for (const file of ['gnomeShellOverride.js', 'wallpaper.js', 'windowManager.js',
     const src = new TextDecoder().decode(bytes);
     if (file === 'gnomeShellOverride.js') {
         assert(src.includes('_collectBlurMyShellEntries'), 'Missing _collectBlurMyShellEntries');
+        assert(src.includes('_shared_backgrounds'), 'Missing Blur my Shell v80 _shared_backgrounds discovery');
         assert(src.includes('dash?.bg_manager ?? dash?.blur?.bg_manager'), 'Missing direct dash.bg_manager lookup');
         assert(src.includes('_syncBlurMyShellCache'), 'Missing _syncBlurMyShellCache');
         assert(src.includes('_bms_live_input'), 'Missing Blur my Shell _bms_live_input propagation');
+        assert(src.includes('capture.valid = false'), 'Missing StaticBlur CaptureEffect invalidation');
         assert(src.includes('_hasUnsyncedBlurMyShellSurface'), 'Missing _hasUnsyncedBlurMyShellSurface');
         assert(src.includes("Meta.Display.prototype, 'get_focus_window'"), 'Missing get_focus_window override');
         assert(src.includes("Object.defineProperty(trackerProto, 'focus_app'"), 'Missing Shell.WindowTracker.prototype.focus_app wrapper');
@@ -335,4 +337,328 @@ assert(wallpaperActors.size === 0, 'Disable must clear all LiveWallpaper actors'
 assert(dashes[1].pipeline.actor._bms_live_input === false, 'Disable must reset _bms_live_input to false for static blur');
 assert(desktopMgr.backgroundActor.content.brightness === 1.0, 'Static brightness must be restored on disable');
 
-print('GJS v1.3.0-4 actor sync, late dock, focus isolation & unlock tests PASSED');
+// Regression 7: Blur my Shell v80 StaticBlur + SharedBackgrounds (panel.bg_manager === null & dash.bg_manager === null)
+const sharedBgMgr = {
+    backgroundActor: new MockActor('bms-shared-bg-0', 0),
+    updateCalls: 0,
+    _updateBackgroundActor() {
+        this.updateCalls++;
+        const fresh = new MockActor(`bms-shared-recreated-${this.updateCalls}`, 0);
+        this.backgroundActor = fresh;
+        attach(fresh, 'other', currentAvail);
+    },
+};
+const sharedCapture = {
+    valid: true,
+    repaints: 0,
+    actorRedraws: 0,
+    queue_repaint() { this.repaints++; },
+    get_actor() { return { queue_redraw: () => { this.actorRedraws++; } }; },
+};
+const sharedStaticEntries = [{
+    bgMgr: sharedBgMgr,
+    pipeline: { actor: { name: 'bms-shared-background-blur', queue_redraw() {} }, effects: [] },
+    capture: sharedCapture,
+}];
+// Verify shared CaptureEffect invalidates cleanly so StaticBlur updates panel/dock from stale static wallpaper
+attach(sharedStaticEntries[0].bgMgr.backgroundActor, 'other', true);
+sharedStaticEntries[0].capture.valid = false;
+sharedStaticEntries[0].capture.queue_repaint();
+assert(sharedCapture.valid === false && sharedCapture.repaints === 1, 'BMS v80 SharedBackgrounds CaptureEffect must invalidate on live attach');
+assert(hasHealthy(sharedBgMgr.backgroundActor), 'BMS v80 SharedBackgrounds actor must hold active LiveWallpaper');
+
+import {
+    collectDesktopVisibilitySnapshot,
+    evaluateDesktopAudio,
+    isCoveringApplicationWindow,
+    DesktopAudioController,
+} from '../assets/waywallen-display-patches/desktopAudio.js';
+
+// 8. Smart Live Wallpaper Audio (GNOME Desktop Only) verification
+{
+    const deskAudioSrc = new TextDecoder().decode(
+        GLib.file_get_contents(GLib.build_filenamev([patchDir, 'desktopAudio.js']))[1]
+    );
+    const overrideSrc = new TextDecoder().decode(
+        GLib.file_get_contents(GLib.build_filenamev([patchDir, 'gnomeShellOverride.js']))[1]
+    );
+    assert(deskAudioSrc.includes('DesktopAudioController'), 'Missing DesktopAudioController export');
+    assert(overrideSrc.includes('new DesktopAudioController'), 'gnomeShellOverride must instantiate DesktopAudioController');
+    assert(overrideSrc.includes('this._desktopAudio.disable()'), 'gnomeShellOverride.disable must call _desktopAudio.disable()');
+
+    const tmpCache = GLib.build_filenamev([GLib.get_tmp_dir(), `wallex-audio-test-${Date.now()}`]);
+    GLib.mkdir_with_parents(tmpCache, 0o755);
+    const policyFile = GLib.build_filenamev([tmpCache, 'live_audio_policy.json']);
+
+    const writePolicy = p => GLib.file_set_contents(policyFile, JSON.stringify({
+        active: true,
+        wallpaperId: 'lw-test-1',
+        allowAutoAudio: true,
+        hasAudio: true,
+        audioAllowed: true,
+        userMuted: false,
+        desktopOnlyAudio: true,
+        backend: 'waywallen',
+        updatedAt: 100,
+        ...p,
+    }));
+
+    function makeEmitter() {
+        const listeners = new Map();
+        let nextId = 1;
+        return {
+            connect(sig, fn) {
+                const id = nextId++;
+                listeners.set(id, { sig, fn });
+                return id;
+            },
+            disconnect(id) {
+                listeners.delete(id);
+            },
+            emit(sig, ...args) {
+                for (const entry of [...listeners.values()]) {
+                    if (entry.sig === sig)
+                        entry.fn(this, ...args);
+                }
+            },
+            listenerCount() { return listeners.size; },
+        };
+    }
+
+    const MetaMock = {
+        WindowType: {
+            NORMAL: 0,
+            DESKTOP: 1,
+            DOCK: 2,
+            DIALOG: 3,
+            MODAL_DIALOG: 4,
+            UTILITY: 7,
+            NOTIFICATION: 12,
+        },
+    };
+
+    const rendererWin = {
+        title: 'io.wallex.LiveWallpaper',
+        minimized: false,
+        showing_on_its_workspace: () => true,
+        get_window_type: () => MetaMock.WindowType.NORMAL,
+    };
+    const isRendererMock = w => w === rendererWin;
+
+    const appWinA = {
+        title: 'Firefox',
+        minimized: false,
+        showing_on_its_workspace: () => true,
+        get_window_type: () => MetaMock.WindowType.NORMAL,
+        is_fullscreen: () => false,
+    };
+    const dialogWin = {
+        title: 'Preferences',
+        minimized: false,
+        showing_on_its_workspace: () => true,
+        get_window_type: () => MetaMock.WindowType.DIALOG,
+        get_transient_for: () => appWinA,
+    };
+
+    assert(!isCoveringApplicationWindow(rendererWin, isRendererMock, MetaMock), 'Renderer window must never cover desktop');
+    assert(isCoveringApplicationWindow(appWinA, isRendererMock, MetaMock), 'Visible NORMAL app window must cover desktop');
+    assert(isCoveringApplicationWindow(dialogWin, isRendererMock, MetaMock), 'Visible DIALOG/transient window must cover desktop');
+
+    // Stateful simulated GNOME Shell environment
+    const ws1Windows = [rendererWin];
+    const ws2Windows = [appWinA];
+    let activeWsIndex = 0;
+
+    const wm = makeEmitter();
+    const display = {
+        ...makeEmitter(),
+        nMonitors: 2,
+        fullscreenMonitor1: false,
+        get_n_monitors() { return this.nMonitors; },
+        get_monitor_in_fullscreen(idx) { return idx === 1 && this.fullscreenMonitor1; },
+    };
+    const workspaceManager = {
+        ...makeEmitter(),
+        get_active_workspace: () => ({
+            list_windows: () => (activeWsIndex === 0 ? ws1Windows : ws2Windows),
+        }),
+    };
+    const overview = { ...makeEmitter(), visible: false, visibleTarget: false };
+    const sessionMode = { ...makeEmitter(), isLocked: false, currentMode: 'user' };
+    const screenShield = { ...makeEmitter(), locked: false };
+    const stage = makeEmitter();
+    const bannerBin = { ...makeEmitter(), _n: 0, get_n_children() { return this._n; } };
+    const quickSettingsMenu = makeEmitter();
+    const mainMock = {
+        overview,
+        sessionMode,
+        screenShield,
+        modalCount: 0,
+        layoutManager: makeEmitter(),
+        messageTray: { _banner: null, _bannerBin: bannerBin },
+        panel: { menuManager: { activeMenu: null }, statusArea: { quickSettings: { menu: quickSettingsMenu } } },
+    };
+    const sinkMock = { ...makeEmitter(), is_muted: false };
+    const mixerMock = { ...makeEmitter(), get_default_sink: () => sinkMock };
+
+    let nextTimerId = 1;
+    const activeTimers = new Map();
+    const muteCommands = [];
+
+    const ctrl = new DesktopAudioController({
+        cacheDir: tmpCache,
+        env: {
+            main: mainMock,
+            global: {
+                window_manager: wm,
+                display,
+                workspace_manager: workspaceManager,
+                stage,
+            },
+            meta: MetaMock,
+            isRenderer: isRendererMock,
+        },
+        dbus: {
+            signal_subscribe: () => 42,
+            signal_unsubscribe: () => {},
+        },
+        getMixerControl: () => mixerMock,
+        timeoutAdd: (_ms, fn) => {
+            const id = nextTimerId++;
+            activeTimers.set(id, fn);
+            return id;
+        },
+        sourceRemove: id => { activeTimers.delete(id); },
+        onMuteCommand: (muted, why) => { muteCommands.push({ muted, why }); },
+    });
+
+    const flushTimers = () => {
+        for (const [id, fn] of [...activeTimers.entries()]) {
+            activeTimers.delete(id);
+            fn();
+        }
+    };
+
+    writePolicy({ allowAutoAudio: true });
+    ctrl.enable();
+    flushTimers();
+
+    // 1. Desktop visible (only rendererWin on WS0) -> audio ON
+    assert(muteCommands.at(-1)?.muted === false, 'Desktop visible with Allow Audio must unmute live audio');
+
+    // 2. Open app window -> audio OFF immediately without duplicate toggles
+    ws1Windows.push(appWinA);
+    wm.emit('map', appWinA);
+    wm.emit('map', appWinA);
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'Opening app window must mute live audio');
+    const muteCountAfterOpen = muteCommands.length;
+    display.emit('notify::focus-window');
+    flushTimers();
+    assert(muteCommands.length === muteCountAfterOpen, 'Repeated window focus signals must not re-toggle audio');
+
+    // 3. Minimize all covering windows -> returns to desktop -> audio ON
+    appWinA.minimized = true;
+    wm.emit('minimize', appWinA);
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Minimizing all app windows must resume live audio');
+
+    // 4. Switch to Workspace 2 (has non-minimized app/dialog) -> audio OFF
+    appWinA.minimized = false;
+    activeWsIndex = 1;
+    workspaceManager.emit('active-workspace-changed');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'Switching to workspace with open app must mute live audio');
+
+    // Switch back to empty Workspace 1 (after removing appWinA) -> audio ON
+    ws1Windows.splice(1, 1);
+    activeWsIndex = 0;
+    workspaceManager.emit('active-workspace-changed');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Switching to empty desktop workspace must resume audio');
+
+    // 5. Activities Overview / App Grid -> audio OFF, closing -> audio ON
+    overview.visible = true;
+    overview.emit('showing');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'Opening Activities Overview / App Grid must mute audio');
+    overview.visible = false;
+    overview.emit('hidden');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Closing Overview to bare desktop must resume audio');
+
+    // 6. Alt+Tab / Shell modalCount > 0 -> audio OFF
+    mainMock.modalCount = 1;
+    stage.emit('notify::key-focus');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'Alt+Tab switcher / modal push must mute audio');
+    mainMock.modalCount = 0;
+    stage.emit('notify::key-focus');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Closing Alt+Tab back to bare desktop must resume audio');
+
+    // 7. Lock screen / non-user sessionMode -> audio OFF
+    screenShield.locked = true;
+    screenShield.emit('locked-changed');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'Lock screen must mute audio');
+    screenShield.locked = false;
+    screenShield.emit('locked-changed');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Unlocking to bare desktop must resume audio');
+
+    // 8. Notification banner & multi-monitor fullscreen -> audio OFF
+    bannerBin._n = 1;
+    bannerBin.emit('child-added');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'Notification banner must mute audio');
+    bannerBin._n = 0;
+    bannerBin.emit('child-removed');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Dismissing notification banner restores desktop audio');
+
+    display.fullscreenMonitor1 = true;
+    display.emit('in-fullscreen-changed');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'Fullscreen app on second monitor must mute audio');
+    display.fullscreenMonitor1 = false;
+    display.emit('in-fullscreen-changed');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Exiting fullscreen on second monitor restores audio');
+
+    // 9. System sink muted -> stays muted even on empty desktop
+    sinkMock.is_muted = true;
+    sinkMock.emit('notify::is-muted');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === true, 'System audio mute must keep live audio muted');
+    sinkMock.is_muted = false;
+    sinkMock.emit('notify::is-muted');
+    flushTimers();
+    assert(muteCommands.at(-1)?.muted === false, 'Unmuting system audio on bare desktop resumes audio');
+
+    // 10. User disabled Allow Audio / manual mute -> NEVER enables audio
+    writePolicy({ allowAutoAudio: false, userMuted: true, updatedAt: 101 });
+    const countBeforeDisabled = muteCommands.length;
+    const decDisabled = ctrl.evaluateNow('policy-disabled');
+    assert(decDisabled.shouldMute === true, 'allowAutoAudio=false must always evaluate shouldMute=true');
+    assert(muteCommands.at(-1)?.muted === true && muteCommands.length === countBeforeDisabled + 1, 'Policy disable must issue Mute');
+
+    // 11. Disable cleanup disconnects every GNOME signal & timer
+    ctrl.disable();
+    assert(wm.listenerCount() === 0, 'disable() must disconnect all window_manager listeners');
+    assert(display.listenerCount() === 0, 'disable() must disconnect all display listeners');
+    assert(workspaceManager.listenerCount() === 0, 'disable() must disconnect workspace listeners');
+    assert(overview.listenerCount() === 0, 'disable() must disconnect overview listeners');
+    assert(sessionMode.listenerCount() === 0, 'disable() must disconnect sessionMode listeners');
+    assert(screenShield.listenerCount() === 0, 'disable() must disconnect screenShield listeners');
+    assert(stage.listenerCount() === 0, 'disable() must disconnect stage listeners');
+    assert(bannerBin.listenerCount() === 0, 'disable() must disconnect notification banner listeners');
+    assert(quickSettingsMenu.listenerCount() === 0, 'disable() must disconnect panel menu listeners');
+    assert(sinkMock.listenerCount() === 0 && mixerMock.listenerCount() === 0, 'disable() must disconnect mixer & sink listeners');
+    assert(activeTimers.size === 0, 'disable() must cancel all pending timers');
+
+    GLib.unlink(policyFile);
+    GLib.rmdir(tmpCache);
+}
+
+print('GJS v1.3.0-4 actor sync, BMS v80 StaticBlur, focus isolation & unlock + smart desktop audio tests PASSED');

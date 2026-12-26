@@ -102,6 +102,7 @@ impl PreviewDashboard {
 
         let close_preview_btn = gtk4::Button::from_icon_name("wallex-close-symbolic");
         close_preview_btn.add_css_class("icon-pill-btn");
+        close_preview_btn.add_css_class("preview-close-btn");
         close_preview_btn.set_tooltip_text(Some("Close Preview (Esc)"));
         close_preview_btn.connect_clicked(move |_| on_close());
 

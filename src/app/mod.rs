@@ -16,8 +16,45 @@ use std::sync::Arc;
 
 pub struct WallexApp;
 
+/// Prevents GStreamer's `nvh264dec` (`CUDAMemory`) from stalling GTK4's Intel/AMD Wayland
+/// `gtk4paintablesink` during 4K video previews (~4 fps cross-GPU readback -> ~27+ fps smooth decode).
+fn configure_gstreamer_preview_env() {
+    if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_some() {
+        return;
+    }
+    let has_nvidia = std::fs::read_dir("/sys/class/drm")
+        .ok()
+        .map(|rd| {
+            let mut found_nv = false;
+            let mut found_igpu = false;
+            for ent in rd.flatten() {
+                if !ent.file_name().to_string_lossy().starts_with("renderD") {
+                    continue;
+                }
+                if let Ok(v) = std::fs::read_to_string(ent.path().join("device/vendor")) {
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "0x10de" => found_nv = true,
+                        "0x8086" | "0x1002" => found_igpu = true,
+                        _ => {}
+                    }
+                }
+            }
+            found_nv && found_igpu
+        })
+        .unwrap_or(false);
+    if has_nvidia {
+        unsafe {
+            std::env::set_var(
+                "GST_PLUGIN_FEATURE_RANK",
+                "nvh264dec:NONE,nvh265dec:NONE,nvvp9dec:NONE,nvav1dec:NONE",
+            );
+        }
+    }
+}
+
 impl WallexApp {
     pub fn run(admin_mode: bool) -> gtk4::glib::ExitCode {
+        configure_gstreamer_preview_env();
         let app = adw::Application::builder()
             .application_id("io.wallex.Desktop")
             .flags(gio::ApplicationFlags::NON_UNIQUE)

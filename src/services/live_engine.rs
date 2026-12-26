@@ -133,6 +133,80 @@ impl LivePlaybackManager {
         self.paths.cache_dir.join("live_renderer.ctl")
     }
 
+    pub fn audio_policy_file(&self) -> PathBuf {
+        self.paths.cache_dir.join("live_audio_policy.json")
+    }
+
+    pub fn desktop_audio_state_file(&self) -> PathBuf {
+        self.paths.cache_dir.join("live_desktop_audio.json")
+    }
+
+    pub fn build_audio_policy_json(
+        wallpaper_id: Option<&str>,
+        settings: &LiveWallpaperSettings,
+        has_audio: bool,
+        audio_allowed: bool,
+        backend: LiveEngineBackend,
+    ) -> serde_json::Value {
+        let active = wallpaper_id.is_some();
+        let effective_muted = settings.effective_muted(has_audio, audio_allowed);
+        let allow_auto_audio = active && !effective_muted;
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        serde_json::json!({
+            "active": active,
+            "wallpaperId": wallpaper_id.unwrap_or(""),
+            "allowAutoAudio": allow_auto_audio,
+            "hasAudio": has_audio,
+            "audioAllowed": audio_allowed,
+            "userMuted": settings.muted,
+            "audioMode": match settings.audio_mode {
+                LiveAudioMode::WithoutAudio => "without_audio",
+                LiveAudioMode::WithAudio => "with_audio",
+            },
+            "volume": settings.effective_volume(has_audio, audio_allowed),
+            "desktopOnlyAudio": true,
+            "backend": match backend {
+                LiveEngineBackend::Waywallen => "waywallen",
+                LiveEngineBackend::LegacyGtk => "legacy_gtk",
+            },
+            "updatedAt": updated_at,
+        })
+    }
+
+    pub fn write_audio_policy(
+        &self,
+        wallpaper_id: Option<&str>,
+        settings: &LiveWallpaperSettings,
+        has_audio: bool,
+        audio_allowed: bool,
+        backend: LiveEngineBackend,
+    ) {
+        let payload = Self::build_audio_policy_json(
+            wallpaper_id,
+            settings,
+            has_audio,
+            audio_allowed,
+            backend,
+        );
+        let Ok(raw) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let path = self.audio_policy_file();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, raw.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
     pub fn live_storage_dir(&self) -> PathBuf {
         self.paths.data_dir.join("live_wallpapers")
     }
@@ -239,6 +313,13 @@ impl LivePlaybackManager {
         if let Ok(mut id) = self.active_waywallen_id.lock() {
             *id = None;
         }
+        self.write_audio_policy(
+            None,
+            &LiveWallpaperSettings::default(),
+            false,
+            false,
+            self.active_backend(),
+        );
         self.kill_legacy_renderer_only();
     }
 
@@ -297,59 +378,75 @@ impl LivePlaybackManager {
 
         if settings.engine_preference != LiveEnginePreference::LegacyGtk {
             match self.waywallen.detect_installation() {
-                Some(inst) => match self
-                    .waywallen
-                    .apply_live_wallpaper(&inst, lw, &local_video, settings)
-                {
-                    Ok(outcome) => {
-                        if let Ok(mut b) = self.active_backend.lock() {
-                            *b = LiveEngineBackend::Waywallen;
+                Some(inst) => {
+                    self.write_audio_policy(
+                        Some(&lw.id),
+                        settings,
+                        lw.has_audio,
+                        lw.audio_allowed,
+                        LiveEngineBackend::Waywallen,
+                    );
+                    match self
+                        .waywallen
+                        .apply_live_wallpaper(&inst, lw, &local_video, settings)
+                    {
+                        Ok(outcome) => {
+                            if let Ok(mut b) = self.active_backend.lock() {
+                                *b = LiveEngineBackend::Waywallen;
+                            }
+                            if let Ok(mut wid) = self.active_waywallen_id.lock() {
+                                *wid = Some(outcome.waywallen_wallpaper_id.clone());
+                            }
+                            settings.active_live_wallpaper_id = Some(lw.id.clone());
+                            self.sync_autostart(settings);
+                            if let Ok(mut st) = self.state.lock() {
+                                *st = LivePlaybackState::Playing {
+                                    wallpaper_id: lw.id.clone(),
+                                    title: lw.title.clone(),
+                                    paused_reason: None,
+                                };
+                            }
+                            if let Ok(mut rec) = self.recovery.lock() {
+                                rec.active_wallpaper = Some(lw.clone());
+                                rec.applied_at = Some(Instant::now());
+                                rec.graceful_stop = false;
+                                rec.was_locked = false;
+                                rec.pending_unlock_recovery = false;
+                            }
+                            let muted = settings.effective_muted(lw.has_audio, lw.audio_allowed);
+                            self.diag.record(
+                                "LiveWallpaper",
+                                format!(
+                                    "Applied '{}' via Waywallen (id={}, renderer={}, displays={}, muted={}, decoder={})",
+                                    lw.title,
+                                    outcome.waywallen_wallpaper_id,
+                                    outcome.renderer_id,
+                                    outcome.target_displays,
+                                    muted,
+                                    outcome.decoder_mode.as_deref().unwrap_or("pending"),
+                                ),
+                            );
+                            return Ok(false);
                         }
-                        if let Ok(mut wid) = self.active_waywallen_id.lock() {
-                            *wid = Some(outcome.waywallen_wallpaper_id.clone());
+                        Err(err) => {
+                            self.write_audio_policy(
+                                None,
+                                settings,
+                                false,
+                                false,
+                                LiveEngineBackend::Waywallen,
+                            );
+                            self.diag.record(
+                                "LiveWallpaper",
+                                format!("Waywallen engine error: {err}"),
+                            );
+                            // Never silently fall back to LegacyGtk (io.wallex.LiveWallpaper) when
+                            // Waywallen is installed: on GNOME Wayland without the legacy extension,
+                            // LegacyGtk opens a laggy fullscreen application window in Overview/top bar.
+                            return Err(err);
                         }
-                        settings.active_live_wallpaper_id = Some(lw.id.clone());
-                        self.sync_autostart(settings);
-                        if let Ok(mut st) = self.state.lock() {
-                            *st = LivePlaybackState::Playing {
-                                wallpaper_id: lw.id.clone(),
-                                title: lw.title.clone(),
-                                paused_reason: None,
-                            };
-                        }
-                        if let Ok(mut rec) = self.recovery.lock() {
-                            rec.active_wallpaper = Some(lw.clone());
-                            rec.applied_at = Some(Instant::now());
-                            rec.graceful_stop = false;
-                            rec.was_locked = false;
-                            rec.pending_unlock_recovery = false;
-                        }
-                        let muted = settings.effective_muted(lw.has_audio, lw.audio_allowed);
-                        self.diag.record(
-                            "LiveWallpaper",
-                            format!(
-                                "Applied '{}' via Waywallen (id={}, renderer={}, displays={}, muted={}, decoder={})",
-                                lw.title,
-                                outcome.waywallen_wallpaper_id,
-                                outcome.renderer_id,
-                                outcome.target_displays,
-                                muted,
-                                outcome.decoder_mode.as_deref().unwrap_or("pending"),
-                            ),
-                        );
-                        return Ok(false);
                     }
-                    Err(err) => {
-                        self.diag.record(
-                            "LiveWallpaper",
-                            format!("Waywallen engine error: {err}"),
-                        );
-                        // Never silently fall back to LegacyGtk (io.wallex.LiveWallpaper) when
-                        // Waywallen is installed: on GNOME Wayland without the legacy extension,
-                        // LegacyGtk opens a laggy fullscreen application window in Overview/top bar.
-                        return Err(err);
-                    }
-                },
+                }
                 None => {
                     let msg = "Waywallen binary is not installed; install Waywallen or use Legacy GTK4 fallback.".to_string();
                     if settings.engine_preference == LiveEnginePreference::Waywallen {
@@ -364,6 +461,13 @@ impl LivePlaybackManager {
         let _ = self.waywallen.stop_playback(self.waywallen.detect_installation().as_ref());
         let ext_newly_installed = self.ensure_gnome_extension().unwrap_or(false);
         self.write_ctl_state(settings, lw.has_audio, lw.audio_allowed, false, false);
+        self.write_audio_policy(
+            Some(&lw.id),
+            settings,
+            lw.has_audio,
+            lw.audio_allowed,
+            LiveEngineBackend::LegacyGtk,
+        );
 
         let exe = std::env::current_exe().map_err(|e| format!("Cannot locate wallex binary: {e}"))?;
         let muted = settings.effective_muted(lw.has_audio, lw.audio_allowed);
@@ -431,7 +535,10 @@ impl LivePlaybackManager {
         has_audio: bool,
         audio_allowed: bool,
     ) {
-        if self.active_backend() == LiveEngineBackend::Waywallen {
+        let backend = self.active_backend();
+        let active_id = settings.active_live_wallpaper_id.as_deref();
+        self.write_audio_policy(active_id, settings, has_audio, audio_allowed, backend);
+        if backend == LiveEngineBackend::Waywallen {
             if let Some(inst) = self.waywallen.detect_installation() {
                 if let Some(ww_id) = self.active_waywallen_id() {
                     let _ = self.waywallen.apply_audio_settings(
@@ -454,7 +561,15 @@ impl LivePlaybackManager {
         has_audio: bool,
         audio_allowed: bool,
     ) {
-        if self.active_backend() == LiveEngineBackend::Waywallen {
+        let backend = self.active_backend();
+        self.write_audio_policy(
+            settings.active_live_wallpaper_id.as_deref(),
+            settings,
+            has_audio,
+            audio_allowed,
+            backend,
+        );
+        if backend == LiveEngineBackend::Waywallen {
             let _ = self
                 .waywallen
                 .sync_settings_over_ws(settings, has_audio, audio_allowed);
@@ -470,6 +585,7 @@ impl LivePlaybackManager {
             rec.consecutive_failures = 0;
             rec.active_wallpaper = None;
         }
+        self.write_audio_policy(None, settings, false, false, self.active_backend());
         self.kill_existing_renderer();
         settings.active_live_wallpaper_id = None;
         self.sync_autostart(settings);
@@ -851,6 +967,7 @@ impl LivePlaybackManager {
             rec.pending_unlock_recovery = false;
             rec.active_wallpaper = None;
         }
+        self.write_audio_policy(None, settings, false, false, self.active_backend());
         self.kill_existing_renderer();
         if let Ok(mut st) = self.state.lock() {
             *st = LivePlaybackState::Stopped;
@@ -1267,6 +1384,7 @@ mod tests {
             last_used_at: None,
             created_at: "2026-12-11T00:00:00Z".to_string(),
             is_test_entry: true,
+            is_viewed: false,
         };
         let mut settings = LiveWallpaperSettings {
             active_live_wallpaper_id: Some("rec-test".to_string()),
@@ -1364,6 +1482,7 @@ mod tests {
             last_used_at: None,
             created_at: "2026-12-11T00:00:00Z".to_string(),
             is_test_entry: true,
+            is_viewed: false,
         };
 
         let mut settings = LiveWallpaperSettings::default();
@@ -1417,6 +1536,7 @@ mod tests {
             last_used_at: None,
             created_at: "2026-12-11T00:00:00Z".to_string(),
             is_test_entry: true,
+            is_viewed: false,
         };
         (base, paths, lw)
     }
@@ -1599,6 +1719,58 @@ mod tests {
         mgr.sync_autostart_in_home(&base, &fake_exe, &LiveWallpaperSettings::default(), false);
         assert!(!autostart.exists());
         assert!(!unit.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_audio_policy_file_respects_user_and_admin_settings() {
+        let (base, paths, lw) = make_test_paths_and_lw("audio_policy");
+        let diag = DiagnosticsLog::new();
+        let mgr = LivePlaybackManager::new(paths, DesktopWallpaperService::new(diag.clone()), diag);
+
+        // 1. Default WithoutAudio -> never allows auto desktop audio
+        let s_silent = LiveWallpaperSettings::default();
+        mgr.write_audio_policy(Some(&lw.id), &s_silent, true, true, LiveEngineBackend::Waywallen);
+        let p_silent: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mgr.audio_policy_file()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_silent["active"], true);
+        assert_eq!(p_silent["allowAutoAudio"], false);
+        assert_eq!(p_silent["desktopOnlyAudio"], true);
+
+        // 2. WithAudio + unmuted + track exists + admin allows -> auto desktop audio allowed
+        let s_with = LiveWallpaperSettings {
+            audio_mode: LiveAudioMode::WithAudio,
+            muted: false,
+            volume: 0.8,
+            ..Default::default()
+        };
+        mgr.write_audio_policy(Some(&lw.id), &s_with, true, true, LiveEngineBackend::Waywallen);
+        let p_with: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mgr.audio_policy_file()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_with["allowAutoAudio"], true);
+        assert_eq!(p_with["userMuted"], false);
+
+        // 3. Per-wallpaper admin audio_allowed=false or manual muted=true must block auto audio
+        mgr.write_audio_policy(Some(&lw.id), &s_with, true, false, LiveEngineBackend::Waywallen);
+        let p_disallowed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mgr.audio_policy_file()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_disallowed["allowAutoAudio"], false);
+
+        // 4. Stop clears active state
+        mgr.write_audio_policy(None, &s_with, false, false, LiveEngineBackend::Waywallen);
+        let p_stopped: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mgr.audio_policy_file()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p_stopped["active"], false);
+        assert_eq!(p_stopped["allowAutoAudio"], false);
 
         let _ = std::fs::remove_dir_all(&base);
     }

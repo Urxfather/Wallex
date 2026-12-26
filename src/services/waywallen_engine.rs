@@ -767,11 +767,13 @@ impl WaywallenEngine {
             0
         };
 
+        let render_node = Self::detect_optimal_render_node(settings.hwdec_mode);
         let set_payload = build_settings_set_payload(
             &get_payload,
             enable_audio,
             volume_pct,
             settings.hwdec_mode.as_str(),
+            &render_node,
             settings.playback_quality.waywallen_fps(),
             settings.pause_on_fullscreen,
             settings.pause_on_lock,
@@ -779,6 +781,55 @@ impl WaywallenEngine {
         )?;
         let _ = ws_rpc(port, 11, 25, &set_payload)?;
         Ok(())
+    }
+
+    /// Selects the optimal DRM render node for `waywallen-video-renderer`.
+    /// On hybrid Intel + NVIDIA Linux laptops where distribution VA-API omits patented H.264/HEVC
+    /// profiles, pinning NVIDIA's DRM render node enables hardware `vulkan-shared` NVDEC decoding
+    /// with DMA-BUF sharing to the Wayland compositor, cutting CPU decode load dramatically.
+    pub fn detect_optimal_render_node(hwdec_mode: crate::wallpaper::WaywallenHwdec) -> String {
+        if let Ok(explicit) = std::env::var("WALLEX_WAYWALLEN_RENDER_NODE") {
+            return explicit.trim().to_string();
+        }
+        if !matches!(
+            hwdec_mode,
+            crate::wallpaper::WaywallenHwdec::Auto | crate::wallpaper::WaywallenHwdec::Vulkan
+        ) {
+            return String::new();
+        }
+        Self::detect_hybrid_nvidia_render_node_in(Path::new("/sys/class/drm"), Path::new("/dev/dri"))
+            .unwrap_or_default()
+    }
+
+    fn detect_hybrid_nvidia_render_node_in(drm_sys: &Path, dri_dev: &Path) -> Option<String> {
+        let rd = std::fs::read_dir(drm_sys).ok()?;
+        let mut nvidia_nodes: Vec<String> = Vec::new();
+        let mut has_igpu = false;
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if !name.starts_with("renderD") {
+                continue;
+            }
+            let vendor_path = ent.path().join("device/vendor");
+            let Ok(vendor_raw) = std::fs::read_to_string(&vendor_path) else {
+                continue;
+            };
+            let vendor = vendor_raw.trim().to_ascii_lowercase();
+            if vendor == "0x10de" {
+                let dev_path = dri_dev.join(&name);
+                if dev_path.exists() {
+                    nvidia_nodes.push(dev_path.to_string_lossy().to_string());
+                }
+            } else if vendor == "0x8086" || vendor == "0x1002" {
+                has_igpu = true;
+            }
+        }
+        nvidia_nodes.sort();
+        if has_igpu {
+            nvidia_nodes.into_iter().next()
+        } else {
+            None
+        }
     }
 
     pub fn ensure_extension_patches_synced(&self) {
@@ -794,8 +845,10 @@ impl WaywallenEngine {
         }
         for name in [
             "gnomeShellOverride.js",
+            "desktopAudio.js",
             "wallpaper.js",
             "windowManager.js",
+            "pointerForwarder.js",
             "renderer/renderer.js",
         ] {
             let src = patch_dir.join(name);
@@ -882,9 +935,14 @@ impl WaywallenEngine {
             return Err("Waywallen accepted apply request but targeted 0 displays".to_string());
         }
 
-        // Clear any stray manual mute/pause mismatch after apply
+        // Configure audio state AFTER apply:
+        // When muted/Silent/AudioDisabled -> immediately mute.
+        // When WithAudio is allowed and GNOME Shell extension is ACTIVE -> keep stream muted at startup
+        // so desktopAudio.js unmutes ONLY when the user is genuinely on an unobstructed GNOME desktop.
         let muted = settings.effective_muted(lw.has_audio, lw.audio_allowed);
-        let _ = self.run_switch(inst, &[if muted { "mute" } else { "unmute" }]);
+        let ext_active = Self::gnome_extension_state(WAYWALLEN_EXTENSION_UUID) == "ACTIVE";
+        let initial_mute = muted || ext_active;
+        let _ = self.run_switch(inst, &[if initial_mute { "mute" } else { "unmute" }]);
 
         // Poll until extension + display + renderer are genuinely active on desktop (not blind sleep)
         let ready_deadline = Instant::now() + Duration::from_secs(3);
@@ -946,7 +1004,11 @@ impl WaywallenEngine {
             &["property", "set", waywallen_id, "waywallen.enable_audio", enable_str],
         );
         let _ = self.sync_settings_over_ws(settings, has_audio, audio_allowed);
-        let _ = self.run_switch(inst, &[if muted { "mute" } else { "unmute" }]);
+        if muted {
+            let _ = self.run_switch(inst, &["mute"]);
+        } else if Self::gnome_extension_state(WAYWALLEN_EXTENSION_UUID) != "ACTIVE" {
+            let _ = self.run_switch(inst, &["unmute"]);
+        }
         Ok(())
     }
 
@@ -1316,6 +1378,7 @@ fn build_settings_set_payload(
     enable_audio: bool,
     volume_pct: u64,
     hwdec: &str,
+    render_node: &str,
     fps: &str,
     pause_fullscreen: bool,
     pause_lock: bool,
@@ -1363,6 +1426,7 @@ fn build_settings_set_payload(
     video_updates.insert("enable_audio", en_s);
     video_updates.insert("volume", vol_s.as_str());
     video_updates.insert("hwdec", hwdec);
+    video_updates.insert("render_node", render_node);
     video_updates.insert("fps", fps);
     video_updates.insert("loop_file", "inf");
 
@@ -1513,10 +1577,12 @@ fn ws_rpc(port: u16, request_id: u64, payload_field: u32, payload_bytes: &[u8]) 
 
         if let Ok(sf) = parse_fields(&msg) {
             if let Some(resp) = sf.into_iter().find(|f| f.num == 1 && f.wire == 2) {
+                let _ = stream.write_all(&[0x88, 0x80, 0x37, 0x91, 0x5c, 0xa4]);
                 return Ok(resp.bytes);
             }
         }
     }
+    let _ = stream.write_all(&[0x88, 0x80, 0x37, 0x91, 0x5c, 0xa4]);
     Err("Did not receive Response frame from Waywallen daemon".to_string())
 }
 
@@ -1561,7 +1627,18 @@ mod tests {
         let plugin_entry = encode_proto(&[f_bytes(1, b"waywallen-video".to_vec()), f_bytes(2, ps_in)]);
         let sgr_bytes = encode_proto(&[f_bytes(1, global_in), f_bytes(2, plugin_entry)]);
 
-        let out = build_settings_set_payload(&sgr_bytes, true, 42, "vulkan", "60", true, true, false).unwrap();
+        let out = build_settings_set_payload(
+            &sgr_bytes,
+            true,
+            42,
+            "vulkan",
+            "/dev/dri/renderD129",
+            "60",
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         let fields = parse_fields(&out).unwrap();
 
         let global_out = parse_fields(&fields.iter().find(|f| f.num == 1).unwrap().bytes).unwrap();
@@ -1588,7 +1665,30 @@ mod tests {
         assert_eq!(map.get("enable_audio").map(String::as_str), Some("true"));
         assert_eq!(map.get("volume").map(String::as_str), Some("42"));
         assert_eq!(map.get("hwdec").map(String::as_str), Some("vulkan"));
+        assert_eq!(
+            map.get("render_node").map(String::as_str),
+            Some("/dev/dri/renderD129")
+        );
         assert_eq!(map.get("fps").map(String::as_str), Some("60"));
+    }
+
+    #[test]
+    fn test_hybrid_nvidia_render_node_detection() {
+        let base = std::env::temp_dir().join(format!("wallex_drm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let drm = base.join("drm");
+        let dri = base.join("dri");
+        std::fs::create_dir_all(drm.join("renderD128/device")).unwrap();
+        std::fs::create_dir_all(drm.join("renderD129/device")).unwrap();
+        std::fs::create_dir_all(&dri).unwrap();
+        std::fs::write(drm.join("renderD128/device/vendor"), "0x8086\n").unwrap();
+        std::fs::write(drm.join("renderD129/device/vendor"), "0x10de\n").unwrap();
+        std::fs::write(dri.join("renderD128"), b"").unwrap();
+        std::fs::write(dri.join("renderD129"), b"").unwrap();
+
+        let detected = WaywallenEngine::detect_hybrid_nvidia_render_node_in(&drm, &dri);
+        assert_eq!(detected, Some(dri.join("renderD129").to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

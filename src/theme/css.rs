@@ -458,6 +458,32 @@ window.wallex-root.wallex-light button.icon-pill-btn {
     color: #1e293b;
 }
 
+window.wallex-root button.preview-close-btn {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    min-width: 34px;
+    min-height: 34px;
+    color: #ffffff;
+}
+
+window.wallex-root button.preview-close-btn:hover {
+    background-color: rgba(239, 68, 68, 0.85);
+    border-color: rgba(248, 113, 113, 0.9);
+    color: #ffffff;
+}
+
+window.wallex-root.wallex-light button.preview-close-btn {
+    background-color: rgba(15, 23, 42, 0.10);
+    border: 1px solid rgba(15, 23, 42, 0.20);
+    color: #0f172a;
+}
+
+window.wallex-root.wallex-light button.preview-close-btn:hover {
+    background-color: rgba(220, 38, 38, 0.90);
+    border-color: rgba(220, 38, 38, 0.95);
+    color: #ffffff;
+}
+
 /* Floating bottom dock toolbar */
 .floating-dock {
     background: rgba(24, 24, 30, 0.80);
@@ -612,6 +638,22 @@ window.wallex-root.wallex-light button.pill-active label {
 .wallex-light .badge-chip-live {
     background: rgba(22, 163, 74, 0.12);
     color: #166534;
+}
+
+.badge-chip-new {
+    background: rgba(61, 112, 240, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    color: #ffffff;
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.wallex-light .badge-chip-new {
+    background: #2563eb;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    color: #ffffff;
 }
 
 /* Preview immersive canvas */

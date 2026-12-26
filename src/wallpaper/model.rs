@@ -283,6 +283,14 @@ pub fn is_within_last_7_days(ingested_at: &str) -> bool {
 
 pub fn parse_timestamp_utc_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        let mut val = s.parse::<i64>().ok()?;
+        // Support Unix millisecond timestamps as well as Unix seconds.
+        if val >= 1_000_000_000_000 {
+            val /= 1000;
+        }
+        return (val > 0).then_some(val);
+    }
     if s.len() < 19 {
         return None;
     }
@@ -964,5 +972,20 @@ mod tests {
             deduped.iter().filter(|w| wallpaper_matches_category(w, "Anime")).count(),
             cats[0].wallpaper_count
         );
+    }
+
+    #[test]
+    fn test_parse_timestamp_utc_secs_supports_unix_epoch_and_is_within_7_days() {
+        assert_eq!(parse_timestamp_utc_secs("1766720000"), Some(1766720000));
+        assert_eq!(parse_timestamp_utc_secs("1766720000000"), Some(1766720000));
+        assert_eq!(parse_timestamp_utc_secs("0"), None);
+        assert_eq!(parse_timestamp_utc_secs("not-a-timestamp"), None);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(is_within_last_7_days(&(now - 120).to_string()));
+        assert!(!is_within_last_7_days(&(now - (8 * 86_400)).to_string()));
     }
 }

@@ -109,8 +109,10 @@ fn locate_assets_dir(data_dir: &Path) -> PathBuf {
             candidates.push(dir.join("assets"));
             if let Some(p1) = dir.parent() {
                 candidates.push(p1.join("assets"));
+                candidates.push(p1.join("share/wallex/assets"));
                 if let Some(p2) = p1.parent() {
                     candidates.push(p2.join("assets"));
+                    candidates.push(p2.join("share/wallex/assets"));
                 }
             }
         }

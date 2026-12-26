@@ -1,6 +1,6 @@
 Name:           wallex
-Version:        1.3.0
-Release:        7%{?dist}
+Version:        2.0.0
+Release:        1%{?dist}
 Summary:        Native Linux GTK4 & Libadwaita wallpaper studio
 License:        MIT
 URL:            https://github.com/Urxfather/Wallex
@@ -32,6 +32,7 @@ install -Dm0644 %{_sourcedir}/assets/icons/hicolor/scalable/apps/io.wallex.Deskt
 mkdir -p %{buildroot}%{_datadir}/wallex/assets
 cp -a %{_sourcedir}/assets/. %{buildroot}%{_datadir}/wallex/assets/
 rm -f %{buildroot}%{_datadir}/wallex/assets/io.wallex.Desktop.desktop
+rm -rf %{buildroot}%{_datadir}/wallex/assets/screenshots %{buildroot}%{_datadir}/wallex/assets/demo
 # Note: GNOME extensions are staged under %{_datadir}/wallex/assets/gnome-shell-extension/
 # rather than installed system-wide into %{_datadir}/gnome-shell/extensions/, preventing
 # automatic conflicts with Waywallen (org.waywallen.gnome@waywallen.io).
@@ -54,6 +55,13 @@ rm -f %{buildroot}%{_datadir}/wallex/assets/io.wallex.Desktop.desktop
 %{_datadir}/wallex/assets
 
 %changelog
+* Sat Dec 26 2026 Wallex Contributors <noreply@github.com> - 2.0.0-1
+- Release Wallex v2.0.0 across RPM, AppImage, and DEB packages
+- Sort live wallpapers newest-first with 7-day New badges and immediate UI refresh after upload
+- Add GNOME Desktop-Only smart live wallpaper audio (auto-plays on visible desktop, auto-mutes over windows, Overview, Alt+Tab, notifications, and lock screen)
+- Add bulk folder live wallpaper upload, streaming progress/ETA speed improvements, and reliable thumbnail generation
+- Add in-app media preview dialog and hardened Waywallen/Blur my Shell desktop integration
+
 * Wed Dec 16 2026 Wallex Contributors <noreply@github.com> - 1.3.0-7
 - Add 15 verified 4K (3840x2160) Live Wallpapers across anime, cyberpunk, sci-fi, space, nature, abstract, and gaming themes
 - Fix automatic thumbnail generation for both video and static wallpapers (non-black frame detection, aspect-ratio preservation, optional custom override, clear error handling)

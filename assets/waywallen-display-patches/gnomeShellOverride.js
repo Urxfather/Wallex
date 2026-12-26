@@ -9,10 +9,12 @@ import * as Background from 'resource:///org/gnome/shell/ui/background.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Workspace from 'resource:///org/gnome/shell/ui/workspace.js';
 import * as WorkspaceThumbnail from 'resource:///org/gnome/shell/ui/workspaceThumbnail.js';
+import * as Volume from 'resource:///org/gnome/shell/ui/status/volume.js';
 
 import * as Wallpaper from './wallpaper.js';
 import {BlurController} from './blur.js';
 import {PauseEffectKind} from './controlCodec.js';
+import {DesktopAudioController} from './desktopAudio.js';
 
 const APPLICATION_ID = Wallpaper.APPLICATION_ID;
 
@@ -26,6 +28,8 @@ export class GnomeShellOverride {
         this._rendererAvailable = false;
         this._rendererLauncher = null;
         this._syncIdleId = 0;
+        this._bmsLiveTimerId = 0;
+        this._uiGroupSyncTimerId = 0;
         this._sessionModeId = 0;
         this._screenShieldId = 0;
         this._monitorsChangedId = 0;
@@ -34,10 +38,12 @@ export class GnomeShellOverride {
         this._extStateChangedId = 0;
         this._bmsDashUpdateIds = [];
         this._bmsDashObj = null;
+        this._overviewSignals = [];
         this._inSyncAllSurfaces = false;
         this._origFocusAppDesc = null;
         this._focusAppNotifyId = 0;
         this._lastOverviewSourceKey = '';
+        this._desktopAudio = null;
     }
 
     enable() {
@@ -213,11 +219,24 @@ export class GnomeShellOverride {
         }
         // Catch dock/taskbar containers or extensions (dash-to-dock / blur-my-shell)
         // that finish initializing AFTER login live restoration starts.
+        // Coalesce with a short timer and filter to Shell/BMS chrome actors so tooltips,
+        // app-grid drags, and popups never force synchronous surface scans per child.
         if (Main.uiGroup?.connect) {
-            this._uiGroupChildAddedId = Main.uiGroup.connect('child-added', () => {
+            this._uiGroupChildAddedId = Main.uiGroup.connect('child-added', (_group, child) => {
+                const name = child?.get_name?.() ?? '';
+                if (name && !name.includes('bms-') && !name.includes('dash') &&
+                    !name.includes('panel') && !name.includes('popup') &&
+                    !name.includes('dock'))
+                    return;
                 this._bindBmsDashSignals();
-                if (this._hasUnsyncedBlurMyShellSurface())
-                    this._scheduleFullSync('ui-group-child-added');
+                if (!this._uiGroupSyncTimerId) {
+                    this._uiGroupSyncTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 180, () => {
+                        this._uiGroupSyncTimerId = 0;
+                        if (this._hasUnsyncedBlurMyShellSurface())
+                            this._scheduleFullSync('ui-group-child-added');
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
             });
         }
         if (Main.extensionManager?.connect) {
@@ -233,6 +252,22 @@ export class GnomeShellOverride {
 
         if (!Main.sessionMode.isLocked)
             this._reloadBackgrounds();
+
+        // Smart desktop-only live wallpaper audio gating (auto mute/unmute without restarting video)
+        try {
+            this._desktopAudio = new DesktopAudioController({
+                env: {
+                    main: Main,
+                    global,
+                    meta: Meta,
+                    isRenderer,
+                },
+                getMixerControl: () => Volume?.getMixerControl?.() ?? null,
+            });
+            this._desktopAudio.enable();
+        } catch (e) {
+            console.warn(`[waywallen] Failed starting desktop audio controller: ${e}`);
+        }
     }
 
     _readOverviewPrefs() {
@@ -256,9 +291,21 @@ export class GnomeShellOverride {
     }
 
     disable() {
+        if (this._desktopAudio) {
+            try { this._desktopAudio.disable(); } catch (_e) {}
+            this._desktopAudio = null;
+        }
         if (this._syncIdleId) {
             GLib.source_remove(this._syncIdleId);
             this._syncIdleId = 0;
+        }
+        if (this._bmsLiveTimerId) {
+            GLib.source_remove(this._bmsLiveTimerId);
+            this._bmsLiveTimerId = 0;
+        }
+        if (this._uiGroupSyncTimerId) {
+            GLib.source_remove(this._uiGroupSyncTimerId);
+            this._uiGroupSyncTimerId = 0;
         }
         if (this._sessionModeId) {
             try { Main.sessionMode?.disconnect(this._sessionModeId); } catch (_e) {}
@@ -314,6 +361,22 @@ export class GnomeShellOverride {
         this._teardownOverviewBackdrop();
         if (!Main.sessionMode.isLocked)
             this._reloadBackgrounds();
+
+        // Smart desktop-only live wallpaper audio gating (auto mute/unmute without restarting video)
+        try {
+            this._desktopAudio = new DesktopAudioController({
+                env: {
+                    main: Main,
+                    global,
+                    meta: Meta,
+                    isRenderer,
+                },
+                getMixerControl: () => Volume?.getMixerControl?.() ?? null,
+            });
+            this._desktopAudio.enable();
+        } catch (e) {
+            console.warn(`[waywallen] Failed starting desktop audio controller: ${e}`);
+        }
     }
 
     // --- Overview backdrop -------------------------------------------------
@@ -331,19 +394,32 @@ export class GnomeShellOverride {
         try {
             this._overviewClones = [];
             this._overviewGroup = Main.layoutManager.overviewGroup;
-            this._overviewBackdropPoll = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT, 1000, () => {
-                    try { this._syncOverviewBackdrop(); } catch (_e) {}
-                    return GLib.SOURCE_CONTINUE;
-                });
-            try { this._syncOverviewBackdrop(); } catch (_e) {}
+            this._overviewSignals = [];
+            if (Main.overview?.connect) {
+                this._overviewSignals.push(
+                    Main.overview.connect('showing', () => {
+                        try { this._syncOverviewBackdrop(); } catch (_e) {}
+                    }),
+                    Main.overview.connect('shown', () => {
+                        try { this._syncOverviewBackdrop(); } catch (_e) {}
+                    }),
+                    Main.overview.connect('hidden', () => {
+                        try { this._invalidateOverviewClones(); } catch (_e) {}
+                    })
+                );
+            }
+            if (Main.overview?.visible) {
+                try { this._syncOverviewBackdrop(); } catch (_e) {}
+            }
             // Keep our clones correctly stacked: just above blur-my-shell's
             // overview background group if present (so our wallpaper shows
             // over its static blur), otherwise at the very bottom. Re-evaluate
             // on any structural change, because blur-my-shell re-inserts its
             // own group at index 0 whenever another child is added.
             const reposition = () => {
-                try { this._repositionOverviewBackdrop(); } catch (_e) {}
+                if (this._overviewClones?.length > 0) {
+                    try { this._repositionOverviewBackdrop(); } catch (_e) {}
+                }
             };
             this._overviewChildAdded = this._overviewGroup.connect('child-added', reposition);
             this._overviewChildRemoved = this._overviewGroup.connect('child-removed', reposition);
@@ -352,8 +428,10 @@ export class GnomeShellOverride {
 
     _bmsOverviewGroup() {
         try {
-            return this._overviewGroup.get_children().find(
-                c => c?.get_name?.() === 'bms-overview-backgroundgroup') ?? null;
+            return this._overviewGroup.get_children().find(c => {
+                const name = c?.get_name?.();
+                return name === 'bms-overview-backgrounds' || name === 'bms-overview-backgroundgroup';
+            }) ?? null;
         } catch (_e) {
             return null;
         }
@@ -392,7 +470,13 @@ export class GnomeShellOverride {
     }
 
     _syncOverviewBackdrop() {
-        if (!this._overviewWallpaper) {
+        if (!this._overviewWallpaper || !Main.overview?.visible) {
+            this._invalidateOverviewClones();
+            return;
+        }
+        // When Blur my Shell's own OverviewBlur is active and mounted in overviewGroup,
+        // avoid creating a second full-screen live Shell.BlurEffect clone over it (major FPS saver).
+        if (global.blur_my_shell?._overview_blur?.enabled && this._bmsOverviewGroup()) {
             this._invalidateOverviewClones();
             return;
         }
@@ -472,10 +556,10 @@ export class GnomeShellOverride {
 
     _teardownOverviewBackdrop() {
         try {
-            if (this._overviewBackdropPoll) {
-                GLib.source_remove(this._overviewBackdropPoll);
-                this._overviewBackdropPoll = 0;
+            for (const id of this._overviewSignals || []) {
+                try { Main.overview?.disconnect(id); } catch (_e) {}
             }
+            this._overviewSignals = [];
             for (const id of ['_overviewChildAdded', '_overviewChildRemoved']) {
                 if (this[id]) {
                     try { this._overviewGroup?.disconnect(this[id]); } catch (_e) {}
@@ -543,6 +627,7 @@ export class GnomeShellOverride {
         if (available) {
             this._scheduleFullSync('renderer-available');
         } else {
+            this._stopBmsLiveTimer();
             this._syncBlurMyShellCache(false);
         }
     }
@@ -619,16 +704,65 @@ export class GnomeShellOverride {
 
     _collectBlurMyShellEntries() {
         const entries = [];
+        const seenBgMgrs = new Set();
+        const pushEntry = (bgMgr, pipeline = null, blurActor = null, extras = {}) => {
+            if (!bgMgr || seenBgMgrs.has(bgMgr))
+                return;
+            seenBgMgrs.add(bgMgr);
+            entries.push({
+                bgMgr,
+                pipeline: pipeline ?? bgMgr._bms_pipeline ?? null,
+                blurActor: blurActor ?? pipeline?.actor ?? bgMgr._bms_pipeline?.actor ?? null,
+                capture: extras.capture ?? null,
+                views: extras.views ?? null,
+                isStaticShared: Boolean(extras.isStaticShared),
+            });
+        };
+
         const bms = global.blur_my_shell;
         if (!bms)
             return entries;
 
+        // Blur my Shell v80+ StaticBlur shares monitor backgrounds across panel, dash-to-dock,
+        // overview, popups, and appfolders via _shared_backgrounds.backgrounds.
+        try {
+            for (const shared of bms._shared_backgrounds?.backgrounds?.values?.() ?? []) {
+                if (shared?.bgManager) {
+                    pushEntry(
+                        shared.bgManager,
+                        shared.pipeline ?? null,
+                        shared.pipeline?.actor ?? null,
+                        {
+                            capture: shared.capture ?? null,
+                            views: shared.views ?? null,
+                            isStaticShared: true,
+                        }
+                    );
+                }
+            }
+        } catch (_e) {}
+
         for (const panel of bms._panel_blur?.actors_list ?? []) {
             if (panel?.bg_manager) {
-                entries.push({
-                    bgMgr: panel.bg_manager,
-                    pipeline: panel.pipeline ?? null,
-                    blurActor: panel.widgets?.background ?? panel.pipeline?.actor ?? null,
+                pushEntry(
+                    panel.bg_manager,
+                    panel.pipeline ?? null,
+                    panel.widgets?.background ?? panel.pipeline?.actor ?? null
+                );
+            }
+            const ownPanel = panel?.widgets?.background?.own;
+            if (ownPanel?.bgManager) {
+                pushEntry(ownPanel.bgManager, ownPanel.pipeline ?? null, ownPanel.actor ?? null, {
+                    isStaticShared: true,
+                });
+            }
+            const ovBg = panel?.overview_background;
+            if (ovBg?.manager) {
+                pushEntry(ovBg.manager, ovBg.added ?? null, ovBg.layer ?? null);
+            }
+            if (ovBg?.blurred?.own?.bgManager) {
+                pushEntry(ovBg.blurred.own.bgManager, ovBg.blurred.own.pipeline ?? null, ovBg.blurred.own.actor ?? null, {
+                    isStaticShared: true,
                 });
             }
         }
@@ -637,10 +771,16 @@ export class GnomeShellOverride {
             // (legacy builds/mocks may also use dash.blur).
             const bgMgr = dash?.bg_manager ?? dash?.blur?.bg_manager ?? null;
             if (bgMgr) {
-                entries.push({
+                pushEntry(
                     bgMgr,
-                    pipeline: dash?.pipeline ?? dash?.blur?.pipeline ?? null,
-                    blurActor: dash?.background ?? dash?.pipeline?.actor ?? dash?.blur?.background ?? null,
+                    dash?.pipeline ?? dash?.blur?.pipeline ?? null,
+                    dash?.background ?? dash?.pipeline?.actor ?? dash?.blur?.background ?? null
+                );
+            }
+            const ownDash = dash?.background?.own;
+            if (ownDash?.bgManager) {
+                pushEntry(ownDash.bgManager, ownDash.pipeline ?? null, ownDash.actor ?? null, {
+                    isStaticShared: true,
                 });
             }
         }
@@ -648,10 +788,16 @@ export class GnomeShellOverride {
             for (const surface of bms._popup?.surfaces?.values?.() ?? []) {
                 const sa = surface?.static_actor;
                 if (sa?.bg_manager) {
-                    entries.push({
-                        bgMgr: sa.bg_manager,
-                        pipeline: sa.pipeline ?? surface?.pipeline ?? null,
-                        blurActor: sa.blur_actor ?? sa.pipeline?.actor ?? null,
+                    pushEntry(
+                        sa.bg_manager,
+                        sa.pipeline ?? surface?.pipeline ?? null,
+                        sa.blur_actor ?? sa.pipeline?.actor ?? null
+                    );
+                }
+                const ownPopup = sa?.blur_actor?.own;
+                if (ownPopup?.bgManager) {
+                    pushEntry(ownPopup.bgManager, ownPopup.pipeline ?? null, ownPopup.actor ?? null, {
+                        isStaticShared: true,
                     });
                 }
             }
@@ -667,20 +813,22 @@ export class GnomeShellOverride {
             if (!comp)
                 continue;
             if (comp.bg_manager) {
-                entries.push({
-                    bgMgr: comp.bg_manager,
-                    pipeline: comp.pipeline ?? null,
-                    blurActor: comp.pipeline?.actor ?? null,
-                });
+                pushEntry(comp.bg_manager, comp.pipeline ?? null, comp.pipeline?.actor ?? null);
             }
             for (const mgr of comp.background_managers ?? []) {
-                if (mgr) {
-                    entries.push({
-                        bgMgr: mgr,
-                        pipeline: mgr._bms_pipeline ?? null,
-                        blurActor: mgr._bms_pipeline?.actor ?? null,
-                    });
-                }
+                if (mgr)
+                    pushEntry(mgr, mgr._bms_pipeline ?? null, mgr._bms_pipeline?.actor ?? null);
+            }
+            for (const group of [comp.overview_background_group, comp.animation_background_group]) {
+                try {
+                    for (const child of group?.get_children?.() ?? []) {
+                        if (child?.own?.bgManager) {
+                            pushEntry(child.own.bgManager, child.own.pipeline ?? null, child.own.actor ?? null, {
+                                isStaticShared: true,
+                            });
+                        }
+                    }
+                } catch (_e) {}
             }
         }
         return entries;
@@ -690,8 +838,20 @@ export class GnomeShellOverride {
         return this._collectBlurMyShellEntries().map(e => e.bgMgr);
     }
 
-    _invalidateBmsPipelineEffects(pipeline, blurActor, forceRepaint = false) {
-        const actors = new Set([pipeline?.actor, blurActor].filter(Boolean));
+    _hasHeavyBlurEffect(entry) {
+        const pActor = entry?.pipeline?.actor ?? entry?.blurActor ?? null;
+        const effects = [
+            ...(entry?.pipeline?.effects ?? []),
+            ...(pActor?.get_effects?.() ?? []),
+        ];
+        return effects.some(e =>
+            e?._bms_effect_type === 'dual_kawase_blur' ||
+            e?._bms_effect_type === 'refraction'
+        );
+    }
+
+    _invalidateBmsPipelineEffects(pipeline, blurActor, forceRepaint = false, capture = null, views = null) {
+        const actors = new Set([pipeline?.actor, blurActor, capture?.get_actor?.()].filter(Boolean));
         const effects = new Set([
             ...(pipeline?.effects ?? []),
             ...[...actors].flatMap(a => a?.get_effects?.() ?? []),
@@ -706,26 +866,118 @@ export class GnomeShellOverride {
                     eff.queue_repaint?.();
             } catch (_e) {}
         }
+        if (capture) {
+            try {
+                capture.valid = false;
+                if (forceRepaint)
+                    capture.queue_repaint?.();
+            } catch (_e) {}
+        }
         if (forceRepaint) {
             for (const a of actors) {
                 try { a.queue_redraw?.(); } catch (_e) {}
             }
+            if (views) {
+                for (const v of views) {
+                    try {
+                        if (v?.mapped)
+                            v.queue_redraw?.();
+                    } catch (_e) {}
+                }
+            }
         }
+    }
+
+    _stopBmsLiveTimer() {
+        if (this._bmsLiveTimerId) {
+            GLib.source_remove(this._bmsLiveTimerId);
+            this._bmsLiveTimerId = 0;
+        }
+    }
+
+    _ensureBmsLiveTimer() {
+        if (this._bmsLiveTimerId || !this._rendererAvailable || Main.sessionMode?.isLocked)
+            return;
+        const entries = this._collectBlurMyShellEntries();
+        const hasVisibleStaticOrHeavy = entries.some(entry => {
+            const bgActor = entry.bgMgr?.backgroundActor;
+            if (!bgActor || !this._hasHealthyLiveWallpaper(bgActor))
+                return false;
+            if (entry.capture)
+                return [...(entry.views ?? [])].some(v => v?.mapped);
+            return this._hasHeavyBlurEffect(entry) && (entry.blurActor?.mapped ?? true);
+        });
+        if (!hasVisibleStaticOrHeavy)
+            return;
+
+        const hasHeavy = entries.some(e => this._hasHeavyBlurEffect(e));
+        const intervalMs = hasHeavy ? 220 : 120;
+        this._bmsLiveTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, intervalMs, () => {
+            if (!this._rendererAvailable || Main.sessionMode?.isLocked) {
+                this._bmsLiveTimerId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            // Skip recapture during Overview open/close/app-grid scroll transitions to preserve 60+ FPS animations.
+            const overviewTransitioning = Boolean(
+                Main.overview?._animationInProgress ||
+                Main.overview?._overview?.controls?._stateAdjustment?.get_transitions?.()?.length
+            );
+            if (overviewTransitioning)
+                return GLib.SOURCE_CONTINUE;
+
+            let anyActive = false;
+            for (const entry of this._collectBlurMyShellEntries()) {
+                const bgActor = entry.bgMgr?.backgroundActor;
+                if (!bgActor || !this._hasHealthyLiveWallpaper(bgActor))
+                    continue;
+                if (entry.capture) {
+                    const anyMapped = [...(entry.views ?? [])].some(v => v?.mapped);
+                    if (!anyMapped)
+                        continue;
+                    anyActive = true;
+                    this._invalidateBmsPipelineEffects(
+                        entry.pipeline, entry.blurActor, true, entry.capture, entry.views);
+                } else if (this._hasHeavyBlurEffect(entry)) {
+                    const pActor = entry.pipeline?.actor ?? entry.blurActor ?? null;
+                    if (pActor && !pActor.mapped)
+                        continue;
+                    anyActive = true;
+                    this._invalidateBmsPipelineEffects(entry.pipeline, pActor, true);
+                }
+            }
+            if (!anyActive) {
+                this._bmsLiveTimerId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
     }
 
     _syncBlurMyShellCache(allowLive) {
         for (const entry of this._collectBlurMyShellEntries()) {
             const bgActor = entry.bgMgr?.backgroundActor ?? null;
             const pActor = entry.pipeline?.actor ?? entry.blurActor ?? null;
-            if (!pActor)
-                continue;
             const wantLive = Boolean(allowLive && bgActor && this._hasHealthyLiveWallpaper(bgActor));
-            const wasLive = Boolean(pActor._bms_live_input);
-            pActor._bms_live_input = wantLive;
-            if (wantLive !== wasLive || !wantLive) {
-                this._invalidateBmsPipelineEffects(entry.pipeline, pActor, true);
+            if (pActor) {
+                const heavy = this._hasHeavyBlurEffect(entry);
+                const wasLive = Boolean(pActor._bms_live_input);
+                // Avoid setting _bms_live_input=true on DualKawaseBlurEffect, which forces 8+ offscreen
+                // GPU passes on every cursor move/scroll frame; refresh it via the throttled timer instead.
+                const desiredLiveFlag = (wantLive && !heavy && !entry.capture);
+                pActor._bms_live_input = desiredLiveFlag;
+                if (wantLive || desiredLiveFlag !== wasLive || !wantLive) {
+                    this._invalidateBmsPipelineEffects(
+                        entry.pipeline, pActor, true, entry.capture, entry.views);
+                }
+            } else if (entry.capture) {
+                this._invalidateBmsPipelineEffects(
+                    entry.pipeline, entry.blurActor, true, entry.capture, entry.views);
             }
         }
+        if (allowLive)
+            this._ensureBmsLiveTimer();
+        else
+            this._stopBmsLiveTimer();
     }
 
     _bindBmsDashSignals() {
@@ -772,8 +1024,12 @@ export class GnomeShellOverride {
                 return true;
             if (this._rendererAvailable) {
                 const pActor = entry.pipeline?.actor ?? entry.blurActor ?? null;
-                if (pActor && !pActor._bms_live_input)
+                if (entry.capture) {
+                    if (entry.capture.valid === false)
+                        return false;
+                } else if (pActor && !this._hasHeavyBlurEffect(entry) && !pActor._bms_live_input) {
                     return true;
+                }
             }
             return false;
         });
@@ -781,9 +1037,21 @@ export class GnomeShellOverride {
 
     _scheduleFullSync(reason = 'unknown') {
         this._dumpSurfaceDiagnostics(`schedule:${reason}`);
+        if (this._desktopAudio) {
+            try { this._desktopAudio.disable(); } catch (_e) {}
+            this._desktopAudio = null;
+        }
         if (this._syncIdleId) {
             GLib.source_remove(this._syncIdleId);
             this._syncIdleId = 0;
+        }
+        if (this._bmsLiveTimerId) {
+            GLib.source_remove(this._bmsLiveTimerId);
+            this._bmsLiveTimerId = 0;
+        }
+        if (this._uiGroupSyncTimerId) {
+            GLib.source_remove(this._uiGroupSyncTimerId);
+            this._uiGroupSyncTimerId = 0;
         }
         this._syncIdleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
             this._syncIdleId = 0;
@@ -936,7 +1204,8 @@ export class GnomeShellOverride {
                     bgMgr.waywallenActor = this._attachToBackgroundActor(
                         refreshed, Wallpaper.WallpaperRole.Other);
                 }
-                this._invalidateBmsPipelineEffects(entry.pipeline, entry.blurActor, true);
+                this._invalidateBmsPipelineEffects(
+                    entry.pipeline, entry.blurActor, true, entry.capture, entry.views);
             }
 
             // 4. Synchronize renderer state / replace stale clones on every tracked LiveWallpaper

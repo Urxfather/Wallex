@@ -618,6 +618,7 @@ pub fn fetch_remote_live_wallpapers(base_url: &str) -> Result<Vec<LiveWallpaper>
             last_used_at: None,
             created_at: r.created_at,
             is_test_entry: false,
+            is_viewed: false,
         })
         .collect())
 }

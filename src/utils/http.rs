@@ -66,17 +66,20 @@ where
     out
 }
 
-/// Shared pooled HTTP agent configured with dual-stack IPv4-first ordering and
-/// bounded connect/global timeouts for Cloudflare Worker and ImageKit requests.
+/// Shared pooled HTTP agent configured with dual-stack IPv4-first ordering,
+/// long-lived keep-alive reuse, and larger socket/TLS streaming buffers for uploads.
 pub fn shared_http_agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let cfg = Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(6)))
-            .timeout_recv_response(Some(Duration::from_secs(15)))
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
             .timeout_global(Some(Duration::from_secs(45)))
-            .max_idle_connections(16)
-            .max_idle_connections_per_host(6)
+            .input_buffer_size(256 * 1024)
+            .output_buffer_size(512 * 1024)
+            .max_idle_connections(24)
+            .max_idle_connections_per_host(8)
+            .max_idle_age(Duration::from_secs(120))
             .build();
         Agent::with_parts(
             cfg,

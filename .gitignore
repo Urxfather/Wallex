@@ -32,7 +32,13 @@ tools/ingestion/*.sqlite*
 .wrangler/
 .claude/
 *.rpm
+*.deb
+*.AppImage
 rpmbuild/
+debbuild/
+appimagebuild/
+dist/
+assets/demo/*.mp4
 
 # OS / Editor metadata
 .DS_Store

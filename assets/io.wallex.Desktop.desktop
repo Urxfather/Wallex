@@ -7,3 +7,4 @@ Exec=wallex
 Terminal=false
 Categories=Graphics;Utility;GTK;
 StartupWMClass=io.wallex.Desktop
+X-AppImage-Version=2.0.0
