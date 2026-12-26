@@ -48,5 +48,5 @@ modules:
     sources:
       - type: git
         url: https://github.com/Urxfather/Wallex.git
-        tag: v2.0.0
+        commit: 607614512ee32389e433eaec2f04c0ab7f3a7174
       - cargo-sources.json
