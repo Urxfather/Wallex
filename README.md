@@ -52,12 +52,12 @@ sudo apt install ./wallex_2.0.0_amd64.deb
 
 ---
 
-## 📸 Dashboard Showcase
+## 📸 Screenshots
 
-### 🔍 Explore
+### 🔍 Explore Dashboard
 **Explore:** Discover and browse wallpapers in one place.
 
-> 🎥 **[Watch Explore Dashboard Demo Video (`explore-demo.mp4`)](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/explore-demo.mp4)**
+![Explore Dashboard](assets/screenshots/explore-dashboard.gif)
 
 ---
 
