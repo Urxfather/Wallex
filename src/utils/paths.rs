@@ -7,6 +7,11 @@ pub fn is_flatpak() -> bool {
     Path::new("/.flatpak-info").exists() || std::env::var_os("FLATPAK_ID").is_some()
 }
 
+/// Returns `true` when Wallex is executing inside a Snap sandbox.
+pub fn is_snap() -> bool {
+    std::env::var_os("SNAP").is_some()
+}
+
 /// Builds a `Command` that executes `program` on the host session when running inside Flatpak
 /// (`flatpak-spawn --host`), or directly when running natively.
 pub fn host_command(program: &str) -> Command {
@@ -133,6 +138,12 @@ fn locate_assets_dir(data_dir: &Path) -> PathBuf {
                     candidates.push(p2.join("share/wallex/assets"));
                 }
             }
+        }
+    }
+    if let Ok(snap_dir) = std::env::var("SNAP") {
+        let p = PathBuf::from(snap_dir).join("usr/share/wallex/assets");
+        if p.join("catalog.json").exists() {
+            return p;
         }
     }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"));

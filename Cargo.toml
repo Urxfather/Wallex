@@ -1,6 +1,6 @@
 [package]
 name = "wallex"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Wallex — Complete native Linux GTK4 & Libadwaita wallpaper discovery and desktop management application"
 license = "MIT"

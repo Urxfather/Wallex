@@ -18,15 +18,24 @@ src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 repo_root = sys.argv[3]
 local_src = f"""      - type: dir
         path: {repo_root}
+        skip:
+          - target
+          - flatpakbuild
+          - .flatpak-builder
+          - rpmbuild
+          - debbuild
+          - appimagebuild
+          - dist
+          - .git
       - {repo_root}/packaging/flatpak/cargo-sources.json"""
 out = re.sub(
-    r"      - type: git\n        url: .*\n        tag: .*\n      - cargo-sources\.json",
+    r"      - type: git\n        url: .*\n        (?:tag|commit): .*\n      - cargo-sources\.json",
     local_src,
     src,
 )
 pathlib.Path(sys.argv[2]).write_text(out, encoding="utf-8")
 PY
 
-flatpak-builder --force-clean --repo="${REPO_DIR}" "${BUILD_DIR}/build-dir" "${LOCAL_MANIFEST}"
+flatpak-builder --user --force-clean --repo="${REPO_DIR}" "${BUILD_DIR}/build-dir" "${LOCAL_MANIFEST}"
 flatpak build-bundle "${REPO_DIR}" "${OUT_DIR}/io.wallex.Desktop-2.0.0-x86_64.flatpak" io.wallex.Desktop
 ls -lh "${OUT_DIR}/io.wallex.Desktop-2.0.0-x86_64.flatpak"

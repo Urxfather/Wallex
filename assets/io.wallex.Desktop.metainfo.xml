@@ -50,6 +50,17 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.0.1" date="2026-12-28">
+      <url type="details">https://github.com/Urxfather/Wallex/releases/tag/v2.0.1</url>
+      <description>
+        <p>Wallex v2.0.1 — Strict Snap &amp; GNOME Wallpaper Portal Fixes</p>
+        <ul>
+          <li>Fixed Snap desktop entry metadata (`meta/gui/wallex.desktop`) so snapd populates `[Snap Info] DesktopFile` for xdg-desktop-portal</li>
+          <li>Fixed `export_portal_parent_window` `GDestroyNotify` ownership and `Cell` lifecycle to eliminate `RefCell already borrowed` panics</li>
+          <li>Added `xdg-desktop-portal` `Request.Response` handling, `PermissionStore` lookup, and Wayland/X11 parent-window handle export</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.0" date="2026-12-26">
       <url type="details">https://github.com/Urxfather/Wallex/releases/tag/v2.0.0</url>
       <description>

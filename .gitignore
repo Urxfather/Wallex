@@ -35,10 +35,12 @@ tools/ingestion/*.sqlite*
 *.deb
 *.AppImage
 *.flatpak
+*.snap
 rpmbuild/
 debbuild/
 appimagebuild/
 flatpakbuild/
+snapbuild/
 .flatpak-builder/
 dist/
 

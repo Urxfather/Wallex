@@ -8,8 +8,8 @@
 
 Discover curated, community, and live 4K wallpapers, organize by theme, and apply backgrounds cleanly across GNOME & Linux desktops — featuring a live adaptive frosted-glass sidebar.
 
-[![Version](https://img.shields.io/badge/Version-v2.0.0-2563eb?style=flat-square)](https://github.com/Urxfather/Wallex/releases/tag/v2.0.0)
-[![Platform](https://img.shields.io/badge/Linux-RPM%20%7C%20AppImage%20%7C%20DEB-3584e4?style=flat-square&logo=linux&logoColor=white)](#-download--install-v200)
+[![Version](https://img.shields.io/badge/Version-v2.0.1-2563eb?style=flat-square)](https://github.com/Urxfather/Wallex/releases/tag/v2.0.1)
+[![Platform](https://img.shields.io/badge/Linux-Snap%20%7C%20RPM%20%7C%20AppImage%20%7C%20DEB-3584e4?style=flat-square&logo=linux&logoColor=white)](#-download--install)
 [![Built With](https://img.shields.io/badge/Built%20with-Rust%20%2B%20GTK4-f97316?style=flat-square&logo=rust&logoColor=white)](#-building-from-source)
 [![License](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](#-license)
 
@@ -17,18 +17,26 @@ Discover curated, community, and live 4K wallpapers, organize by theme, and appl
 
 ---
 
-## 📦 Download & Install (`v2.0.0`)
+## 📦 Download & Install
 
-Download the package for your Linux distribution from [**GitHub Releases (v2.0.0)**](https://github.com/Urxfather/Wallex/releases/tag/v2.0.0):
+Download the latest **Snap (`v2.0.1`)** from [**GitHub Releases (`v2.0.1`)**](https://github.com/Urxfather/Wallex/releases/tag/v2.0.1), or grab **RPM / AppImage / DEB (`v2.0.0`)** from [**GitHub Releases (`v2.0.0`)**](https://github.com/Urxfather/Wallex/releases/tag/v2.0.0):
 
 | Format | Target | Download |
 | :--- | :--- | :--- |
-| 📦 **RPM Package** | Fedora (`x86_64`) | [**`wallex-2.0.0-1.fc45.x86_64.rpm`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex-2.0.0-1.fc45.x86_64.rpm) |
-| 🚀 **AppImage** | Portable Linux (`x86_64`) | [**`Wallex-2.0.0-x86_64.AppImage`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/Wallex-2.0.0-x86_64.AppImage) |
-| 🐧 **DEB Package** | Debian / Ubuntu (`amd64`) | [**`wallex_2.0.0_amd64.deb`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex_2.0.0_amd64.deb) |
+| 🟣 **Snap (`v2.0.1`)** | Strict-confined Linux (`amd64`) | [**`wallex_2.0.1_amd64.snap`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.1/wallex_2.0.1_amd64.snap) |
+| 📦 **RPM Package (`v2.0.0`)** | Fedora (`x86_64`) | [**`wallex-2.0.0-1.fc45.x86_64.rpm`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex-2.0.0-1.fc45.x86_64.rpm) |
+| 🚀 **AppImage (`v2.0.0`)** | Portable Linux (`x86_64`) | [**`Wallex-2.0.0-x86_64.AppImage`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/Wallex-2.0.0-x86_64.AppImage) |
+| 🐧 **DEB Package (`v2.0.0`)** | Debian / Ubuntu (`amd64`) | [**`wallex_2.0.0_amd64.deb`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex_2.0.0_amd64.deb) |
 | 🧊 **Flatpak (Flathub)** | Cross-Distro Linux (`x86_64`) | [**Manifest & Metadata (`io.wallex.Desktop`)**](packaging/flatpak/io.wallex.Desktop.yml) |
 
 ### Quick Install
+
+**Snap (strict confinement):**
+```bash
+# From Snap Store (once published) or local release artifact:
+sudo snap install --dangerous ./wallex_2.0.1_amd64.snap
+snap run wallex
+```
 
 **Flatpak (Flathub — pending approval / local build):**
 ```bash

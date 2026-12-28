@@ -1,0 +1,80 @@
+name: wallex
+base: core24
+version: '2.0.1'
+summary: Native Linux wallpaper studio
+description: |
+  Wallex is a fast, native Linux wallpaper studio built with Rust, GTK4, and
+  Libadwaita. Browse curated, community, and live 4K wallpapers, organize
+  collections by theme, preview artwork in full resolution, and apply desktop
+  backgrounds cleanly through portals.
+
+  Note on Strict Snap Confinement: Static wallpapers, previews, cloud sync,
+  uploads, video probing/thumbnails (ffmpeg-2404), and hardware-accelerated
+  rendering work inside strict confinement. Host-level Waywallen daemon and
+  GNOME Shell extension live-wallpaper desktop integration require host-side
+  services outside strict Snap confinement.
+license: MIT
+grade: stable
+confinement: strict
+adopt-info: wallex
+
+platforms:
+  amd64:
+
+apps:
+  wallex:
+    command: usr/bin/wallex
+    extensions: [gnome]
+    common-id: io.wallex.Desktop
+    desktop: usr/share/applications/io.wallex.Desktop.desktop
+    environment:
+      WALLEX_ASSETS_DIR: $SNAP/usr/share/wallex/assets
+      PATH: $SNAP/ffmpeg-2404/usr/bin:$PATH
+      LD_LIBRARY_PATH: $SNAP/ffmpeg-2404/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR:$LD_LIBRARY_PATH
+    plugs:
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - network
+      - home
+      - removable-media
+      - password-manager-service
+      - audio-playback
+      - ffmpeg-2404
+
+plugs:
+  ffmpeg-2404:
+    interface: content
+    content: ffmpeg-2404
+    target: $SNAP/ffmpeg-2404
+    default-provider: ffmpeg-2404
+
+parts:
+  wallex:
+    plugin: rust
+    source: .
+    parse-info:
+      - usr/share/metainfo/io.wallex.Desktop.metainfo.xml
+    build-packages:
+      - libgtk-4-dev
+      - libadwaita-1-dev
+      - libgraphene-1.0-dev
+      - libsqlite3-dev
+      - pkg-config
+    stage-packages:
+      - libsqlite3-0
+    override-build: |
+      cargo build --release --manifest-path Cargo.toml
+      install -Dm755 target/release/wallex "$CRAFT_PART_INSTALL/usr/bin/wallex"
+      install -Dm644 assets/io.wallex.Desktop.desktop "$CRAFT_PART_INSTALL/usr/share/applications/io.wallex.Desktop.desktop"
+      install -Dm644 assets/io.wallex.Desktop.metainfo.xml "$CRAFT_PART_INSTALL/usr/share/metainfo/io.wallex.Desktop.metainfo.xml"
+      install -Dm644 assets/icons/hicolor/scalable/apps/io.wallex.Desktop.svg "$CRAFT_PART_INSTALL/usr/share/icons/hicolor/scalable/apps/io.wallex.Desktop.svg"
+      install -Dm644 LICENSE "$CRAFT_PART_INSTALL/usr/share/licenses/io.wallex.Desktop/LICENSE"
+      install -Dm644 assets/licenses/WAYWALLEN-MIT.txt "$CRAFT_PART_INSTALL/usr/share/licenses/io.wallex.Desktop/WAYWALLEN-MIT.txt"
+      install -Dm644 assets/licenses/WAYWALLEN-DISPLAY-MIT.txt "$CRAFT_PART_INSTALL/usr/share/licenses/io.wallex.Desktop/WAYWALLEN-DISPLAY-MIT.txt"
+      mkdir -p "$CRAFT_PART_INSTALL/usr/share/wallex/assets"
+      cp -a assets/. "$CRAFT_PART_INSTALL/usr/share/wallex/assets/"
+      rm -f "$CRAFT_PART_INSTALL/usr/share/wallex/assets/io.wallex.Desktop.desktop" "$CRAFT_PART_INSTALL/usr/share/wallex/assets/io.wallex.Desktop.metainfo.xml"
+      rm -rf "$CRAFT_PART_INSTALL/usr/share/wallex/assets/screenshots" "$CRAFT_PART_INSTALL/usr/share/wallex/assets/demo"

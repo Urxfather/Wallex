@@ -1391,67 +1391,69 @@ impl WallexWindow {
         let gen = self.apply_gen.get().wrapping_add(1);
         self.apply_gen.set(gen);
 
-        if !DesktopWallpaperService::needs_apply_preparation(path) {
-            let s = self.settings_store.get();
-            match self
-                .desktop_svc
-                .apply_wallpaper(path, s.default_fit_mode, s.sync_dark_and_light_uri)
-            {
-                Ok(msg) => {
-                    self.refresh_devices_async(self.nav_gen.get());
-                    self.show_toast(&format!("Applied \"{title}\" · {msg}"));
-                }
-                Err(e) => self.show_toast(&format!("Could not set wallpaper: {e}")),
-            }
-            return;
-        }
-
-        let apply_cache_dir = self.paths.cache_dir.join("applied");
-        let src_path = path.to_path_buf();
-        let desktop_svc = self.desktop_svc.clone();
-        self.show_toast(&format!("Preparing \"{title}\" wallpaper…"));
-
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::Builder::new()
-            .name("wallex-apply-prep".into())
-            .spawn(move || {
-                let res = desktop_svc.prepare_apply_path(&src_path, &apply_cache_dir);
-                let _ = tx.send_blocking(res);
-            })
-            .ok();
-
         let w = self.clone();
+        let src_path = path.to_path_buf();
         let title_owned = title.to_string();
-        glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(local_path)) => {
-                    if w.apply_gen.get() != gen {
-                        return;
-                    }
-                    let s = w.settings_store.get();
-                    match w.desktop_svc.apply_wallpaper(
-                        &local_path,
-                        s.default_fit_mode,
-                        s.sync_dark_and_light_uri,
-                    ) {
-                        Ok(msg) => {
-                            w.refresh_devices_async(w.nav_gen.get());
-                            w.show_toast(&format!("Applied \"{title_owned}\" · {msg}"));
-                        }
-                        Err(e) => w.show_toast(&format!("Could not set wallpaper: {e}")),
-                    }
-                }
-                Ok(Err(e)) => {
-                    if w.apply_gen.get() == gen {
-                        w.show_toast(&format!("Could not set wallpaper: {e}"));
-                    }
-                }
-                Err(_) => {
-                    if w.apply_gen.get() == gen {
-                        w.show_toast("Could not set wallpaper: preparation interrupted");
-                    }
-                }
+        export_portal_parent_window(&self.window, move |parent_handle| {
+            let needs_prep = DesktopWallpaperService::needs_apply_preparation(&src_path);
+            let apply_cache_dir = w.paths.cache_dir.join("applied");
+            let desktop_svc = w.desktop_svc.clone();
+            let s = w.settings_store.get();
+            if needs_prep {
+                w.show_toast(&format!("Preparing \"{title_owned}\" wallpaper…"));
             }
+
+            let src_bg = src_path.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::Builder::new()
+                .name("wallex-apply-prep".into())
+                .spawn(move || {
+                    let res = if needs_prep {
+                        desktop_svc
+                            .prepare_apply_path(&src_bg, &apply_cache_dir)
+                            .and_then(|local_path| {
+                                desktop_svc.apply_wallpaper_with_parent(
+                                    &local_path,
+                                    s.default_fit_mode,
+                                    s.sync_dark_and_light_uri,
+                                    &parent_handle,
+                                )
+                            })
+                    } else {
+                        desktop_svc.apply_wallpaper_with_parent(
+                            &src_bg,
+                            s.default_fit_mode,
+                            s.sync_dark_and_light_uri,
+                            &parent_handle,
+                        )
+                    };
+                    let _ = tx.send_blocking(res);
+                })
+                .ok();
+
+            let w_done = w.clone();
+            let title_done = title_owned.clone();
+            glib::spawn_future_local(async move {
+                match rx.recv().await {
+                    Ok(Ok(msg)) => {
+                        if w_done.apply_gen.get() != gen {
+                            return;
+                        }
+                        w_done.refresh_devices_async(w_done.nav_gen.get());
+                        w_done.show_toast(&format!("Applied \"{title_done}\" · {msg}"));
+                    }
+                    Ok(Err(e)) => {
+                        if w_done.apply_gen.get() == gen {
+                            w_done.show_toast(&format!("Could not set wallpaper: {e}"));
+                        }
+                    }
+                    Err(_) => {
+                        if w_done.apply_gen.get() == gen {
+                            w_done.show_toast("Could not set wallpaper: apply task interrupted");
+                        }
+                    }
+                }
+            });
         });
     }
 
@@ -2005,4 +2007,188 @@ mod offline_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_portal_export_normal_then_destroy_runs_once_without_panic() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let calls_cb = calls.clone();
+        let ptr = PortalExportState::into_raw(move |h| calls_cb.borrow_mut().push(h));
+
+        let c_handle = std::ffi::CString::new("abc123").unwrap();
+        unsafe {
+            PortalExportState::on_exported_raw(c_handle.as_ptr(), ptr);
+            PortalExportState::destroy_raw(ptr);
+        }
+
+        assert_eq!(&*calls.borrow(), &["wayland:abc123".to_string()]);
+    }
+
+    #[test]
+    fn test_portal_export_destroy_before_exported_invokes_empty_fallback() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let calls_cb = calls.clone();
+        let ptr = PortalExportState::into_raw(move |h| calls_cb.borrow_mut().push(h));
+
+        unsafe {
+            PortalExportState::destroy_raw(ptr);
+            PortalExportState::destroy_raw(std::ptr::null_mut());
+        }
+
+        assert_eq!(&*calls.borrow(), &[String::new()]);
+    }
+
+    #[test]
+    fn test_portal_export_reentrant_destroy_inside_callback_is_safe() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let slot: std::rc::Rc<std::cell::Cell<*mut std::ffi::c_void>> =
+            std::rc::Rc::new(std::cell::Cell::new(std::ptr::null_mut()));
+
+        let calls_cb = calls.clone();
+        let slot_cb = slot.clone();
+        let ptr = PortalExportState::into_raw(move |h| {
+            calls_cb.borrow_mut().push(h);
+            // Simulate GTK destroying the surface/export synchronously inside the callback.
+            let raw = slot_cb.replace(std::ptr::null_mut());
+            if !raw.is_null() {
+                unsafe { PortalExportState::destroy_raw(raw) };
+            }
+        });
+        slot.set(ptr);
+
+        let c_handle = std::ffi::CString::new("reentrant99").unwrap();
+        unsafe {
+            PortalExportState::on_exported_raw(c_handle.as_ptr(), ptr);
+        }
+
+        assert_eq!(&*calls.borrow(), &["wayland:reentrant99".to_string()]);
+        assert!(slot.get().is_null());
+    }
+
+    #[test]
+    fn test_portal_export_null_or_empty_handle_returns_empty_string() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let calls_cb = calls.clone();
+        let ptr = PortalExportState::into_raw(move |h| calls_cb.borrow_mut().push(h));
+
+        unsafe {
+            PortalExportState::on_exported_raw(std::ptr::null(), ptr);
+            PortalExportState::destroy_raw(ptr);
+        }
+
+        assert_eq!(&*calls.borrow(), &[String::new()]);
+    }
+}
+
+struct PortalExportState {
+    cb: std::cell::Cell<Option<Box<dyn FnOnce(String)>>>,
+}
+
+impl PortalExportState {
+    fn into_raw<F>(on_ready: F) -> *mut std::ffi::c_void
+    where
+        F: FnOnce(String) + 'static,
+    {
+        let boxed = Box::new(Self {
+            cb: std::cell::Cell::new(Some(Box::new(on_ready))),
+        });
+        Box::into_raw(boxed) as *mut std::ffi::c_void
+    }
+
+    /// Invoked by GDK when the Wayland toplevel handle is exported.
+    /// Does NOT free `user_data`; `destroy_raw` (registered as `GDestroyNotify`) owns the `Box`.
+    unsafe fn on_exported_raw(handle: *const std::ffi::c_char, user_data: *mut std::ffi::c_void) {
+        if user_data.is_null() {
+            return;
+        }
+        let s = if handle.is_null() {
+            String::new()
+        } else {
+            let raw = std::ffi::CStr::from_ptr(handle).to_string_lossy();
+            if raw.is_empty() {
+                String::new()
+            } else {
+                format!("wayland:{raw}")
+            }
+        };
+        let taken = {
+            let state = &*(user_data as *const Self);
+            state.cb.take()
+        };
+        if let Some(f) = taken {
+            f(s);
+        }
+    }
+
+    /// `GDestroyNotify` handler: sole owner that reclaims and frees `user_data`.
+    unsafe fn destroy_raw(user_data: *mut std::ffi::c_void) {
+        if user_data.is_null() {
+            return;
+        }
+        let state = Box::from_raw(user_data as *mut Self);
+        let taken = state.cb.take();
+        if let Some(f) = taken {
+            f(String::new());
+        }
+    }
+}
+
+/// Exports an XDG Desktop Portal `parent_window` identifier (`wayland:<handle>` or `x11:0x<xid>`)
+/// from a GTK4 `ApplicationWindow` when running under Wayland or X11 so GNOME Shell / portal
+/// dialogs associate cleanly with the Wallex window.
+fn export_portal_parent_window<F>(win: &adw::ApplicationWindow, on_ready: F)
+where
+    F: FnOnce(String) + 'static,
+{
+    use gtk4::glib::translate::ToGlibPtr;
+    let Some(surface) = win.surface() else {
+        on_ready(String::new());
+        return;
+    };
+    let type_name = surface.type_().name();
+    if type_name == "GdkWaylandToplevel" {
+        extern "C" {
+            fn gdk_wayland_toplevel_export_handle(
+                toplevel: *mut std::ffi::c_void,
+                callback: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, *mut std::ffi::c_void),
+                user_data: *mut std::ffi::c_void,
+                destroy_func: Option<extern "C" fn(*mut std::ffi::c_void)>,
+            ) -> gtk4::glib::ffi::gboolean;
+        }
+        extern "C" fn on_exported(
+            _toplevel: *mut std::ffi::c_void,
+            handle: *const std::ffi::c_char,
+            user_data: *mut std::ffi::c_void,
+        ) {
+            unsafe { PortalExportState::on_exported_raw(handle, user_data) };
+        }
+        extern "C" fn destroy_cb(user_data: *mut std::ffi::c_void) {
+            unsafe { PortalExportState::destroy_raw(user_data) };
+        }
+        let ptr = PortalExportState::into_raw(on_ready);
+        let surf_ptr: *mut gtk4::gdk::ffi::GdkSurface = surface.to_glib_none().0;
+        let ok = unsafe {
+            gdk_wayland_toplevel_export_handle(
+                surf_ptr as *mut std::ffi::c_void,
+                on_exported,
+                ptr,
+                Some(destroy_cb),
+            )
+        };
+        if ok == 0 {
+            unsafe { PortalExportState::destroy_raw(ptr) };
+        }
+        return;
+    }
+    if type_name == "GdkX11Surface" {
+        extern "C" {
+            fn gdk_x11_surface_get_xid(surface: *mut std::ffi::c_void) -> std::os::raw::c_ulong;
+        }
+        let surf_ptr: *mut gtk4::gdk::ffi::GdkSurface = surface.to_glib_none().0;
+        let xid = unsafe { gdk_x11_surface_get_xid(surf_ptr as *mut std::ffi::c_void) };
+        if xid != 0 {
+            on_ready(format!("x11:0x{xid:x}"));
+            return;
+        }
+    }
+    on_ready(String::new());
 }
