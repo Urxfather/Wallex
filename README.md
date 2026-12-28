@@ -23,7 +23,7 @@ Download the latest **Snap (`v2.0.1`)** from [**GitHub Releases (`v2.0.1`)**](ht
 
 | Format | Target | Download |
 | :--- | :--- | :--- |
-| 🟣 **Snap (`v2.0.1`)** | Strict-confined Linux (`amd64`) | [**`wallex_2.0.1_amd64.snap`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.1/wallex_2.0.1_amd64.snap) |
+| 🟣 **Snap (`v2.0.1`)** | Strict-confined Linux (`amd64`) | [**Snap Store (`wallex`)**](https://snapcraft.io/wallex) · [**`wallex_2.0.1_amd64.snap`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.1/wallex_2.0.1_amd64.snap) |
 | 📦 **RPM Package (`v2.0.0`)** | Fedora (`x86_64`) | [**`wallex-2.0.0-1.fc45.x86_64.rpm`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex-2.0.0-1.fc45.x86_64.rpm) |
 | 🚀 **AppImage (`v2.0.0`)** | Portable Linux (`x86_64`) | [**`Wallex-2.0.0-x86_64.AppImage`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/Wallex-2.0.0-x86_64.AppImage) |
 | 🐧 **DEB Package (`v2.0.0`)** | Debian / Ubuntu (`amd64`) | [**`wallex_2.0.0_amd64.deb`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex_2.0.0_amd64.deb) |
@@ -31,11 +31,17 @@ Download the latest **Snap (`v2.0.1`)** from [**GitHub Releases (`v2.0.1`)**](ht
 
 ### Quick Install
 
-**Snap (strict confinement):**
+**Snap (strict confinement — [View on Snap Store](https://snapcraft.io/wallex)):**
+
+[![Get it from the Snap Store](https://snapcraft.io/en/dark/install.svg)](https://snapcraft.io/wallex)
+
 ```bash
-# From Snap Store (once published) or local release artifact:
-sudo snap install --dangerous ./wallex_2.0.1_amd64.snap
+# Install from the Snap Store (latest/stable):
+sudo snap install wallex
 snap run wallex
+
+# Or install the downloaded release artifact locally:
+sudo snap install --dangerous ./wallex_2.0.1_amd64.snap
 ```
 
 **Flatpak (Flathub — pending approval / local build):**
