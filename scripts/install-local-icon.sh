@@ -5,11 +5,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 APP_ID="io.wallex.Desktop"
-ICON_SRC="${REPO_ROOT}/assets/icons/hicolor/scalable/apps/${APP_ID}.svg"
+ICON_SRC="${REPO_ROOT}/data/icons/hicolor/scalable/apps/${APP_ID}.svg"
+SYM_ICON_SRC="${REPO_ROOT}/data/icons/hicolor/symbolic/apps/${APP_ID}-symbolic.svg"
 DESKTOP_SRC="${REPO_ROOT}/assets/${APP_ID}.desktop"
 
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 ICON_DIR="${DATA_HOME}/icons/hicolor/scalable/apps"
+SYM_ICON_DIR="${DATA_HOME}/icons/hicolor/symbolic/apps"
 APP_DIR="${DATA_HOME}/applications"
 
 WITH_SHORTCUT=0
@@ -48,8 +50,11 @@ elif command -v wallex >/dev/null 2>&1; then
   EXEC_BIN="$(command -v wallex)"
 fi
 
-mkdir -p "${ICON_DIR}" "${APP_DIR}"
+mkdir -p "${ICON_DIR}" "${SYM_ICON_DIR}" "${APP_DIR}"
 install -m 0644 "${ICON_SRC}" "${ICON_DIR}/${APP_ID}.svg"
+if [[ -f "${SYM_ICON_SRC}" ]]; then
+  install -m 0644 "${SYM_ICON_SRC}" "${SYM_ICON_DIR}/${APP_ID}-symbolic.svg"
+fi
 
 sed "s|^Exec=.*|Exec=${EXEC_BIN}|" "${DESKTOP_SRC}" > "${APP_DIR}/${APP_ID}.desktop"
 chmod 0644 "${APP_DIR}/${APP_ID}.desktop"

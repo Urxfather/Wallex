@@ -29,6 +29,7 @@ mkdir -p \
   "${PRIME_DIR}/usr/share/applications" \
   "${PRIME_DIR}/usr/share/metainfo" \
   "${PRIME_DIR}/usr/share/icons/hicolor/scalable/apps" \
+  "${PRIME_DIR}/usr/share/icons/hicolor/symbolic/apps" \
   "${PRIME_DIR}/usr/share/licenses/io.wallex.Desktop" \
   "${PRIME_DIR}/usr/share/wallex/assets" \
   "${PRIME_DIR}/meta/gui" \
@@ -42,7 +43,8 @@ mkdir -p \
 install -Dm0755 "${REPO_ROOT}/target/release/wallex" "${PRIME_DIR}/usr/bin/wallex"
 install -Dm0644 "${REPO_ROOT}/assets/io.wallex.Desktop.desktop" "${PRIME_DIR}/usr/share/applications/io.wallex.Desktop.desktop"
 install -Dm0644 "${REPO_ROOT}/assets/io.wallex.Desktop.metainfo.xml" "${PRIME_DIR}/usr/share/metainfo/io.wallex.Desktop.metainfo.xml"
-install -Dm0644 "${REPO_ROOT}/assets/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" "${PRIME_DIR}/usr/share/icons/hicolor/scalable/apps/io.wallex.Desktop.svg"
+install -Dm0644 "${REPO_ROOT}/data/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" "${PRIME_DIR}/usr/share/icons/hicolor/scalable/apps/io.wallex.Desktop.svg"
+install -Dm0644 "${REPO_ROOT}/data/icons/hicolor/symbolic/apps/io.wallex.Desktop-symbolic.svg" "${PRIME_DIR}/usr/share/icons/hicolor/symbolic/apps/io.wallex.Desktop-symbolic.svg"
 install -Dm0644 "${REPO_ROOT}/LICENSE" "${PRIME_DIR}/usr/share/licenses/io.wallex.Desktop/LICENSE"
 install -Dm0644 "${REPO_ROOT}/assets/licenses/WAYWALLEN-MIT.txt" "${PRIME_DIR}/usr/share/licenses/io.wallex.Desktop/WAYWALLEN-MIT.txt"
 install -Dm0644 "${REPO_ROOT}/assets/licenses/WAYWALLEN-DISPLAY-MIT.txt" "${PRIME_DIR}/usr/share/licenses/io.wallex.Desktop/WAYWALLEN-DISPLAY-MIT.txt"

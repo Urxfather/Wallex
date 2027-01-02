@@ -37,7 +37,8 @@ modules:
       - install -Dm755 scripts/setup-waywallen.sh /app/libexec/wallex/setup-waywallen.sh
       - install -Dm644 assets/io.wallex.Desktop.desktop /app/share/applications/io.wallex.Desktop.desktop
       - install -Dm644 assets/io.wallex.Desktop.metainfo.xml /app/share/metainfo/io.wallex.Desktop.metainfo.xml
-      - install -Dm644 assets/icons/hicolor/scalable/apps/io.wallex.Desktop.svg /app/share/icons/hicolor/scalable/apps/io.wallex.Desktop.svg
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.wallex.Desktop.svg /app/share/icons/hicolor/scalable/apps/io.wallex.Desktop.svg
+      - install -Dm644 data/icons/hicolor/symbolic/apps/io.wallex.Desktop-symbolic.svg /app/share/icons/hicolor/symbolic/apps/io.wallex.Desktop-symbolic.svg
       - install -Dm644 LICENSE /app/share/licenses/io.wallex.Desktop/LICENSE
       - install -Dm644 assets/licenses/WAYWALLEN-MIT.txt /app/share/licenses/io.wallex.Desktop/WAYWALLEN-MIT.txt
       - install -Dm644 assets/licenses/WAYWALLEN-DISPLAY-MIT.txt /app/share/licenses/io.wallex.Desktop/WAYWALLEN-DISPLAY-MIT.txt

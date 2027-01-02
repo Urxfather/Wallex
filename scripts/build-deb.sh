@@ -31,7 +31,8 @@ install -Dm0755 "${REPO_ROOT}/scripts/setup-waywallen.sh" "${PKG_ROOT}/usr/libex
 install -Dm0644 "${REPO_ROOT}/assets/licenses/WAYWALLEN-MIT.txt" "${PKG_ROOT}/usr/share/doc/wallex/WAYWALLEN-MIT.txt"
 install -Dm0644 "${REPO_ROOT}/assets/licenses/WAYWALLEN-DISPLAY-MIT.txt" "${PKG_ROOT}/usr/share/doc/wallex/WAYWALLEN-DISPLAY-MIT.txt"
 install -Dm0644 "${REPO_ROOT}/assets/io.wallex.Desktop.desktop" "${PKG_ROOT}/usr/share/applications/io.wallex.Desktop.desktop"
-install -Dm0644 "${REPO_ROOT}/assets/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/io.wallex.Desktop.svg"
+install -Dm0644 "${REPO_ROOT}/data/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/io.wallex.Desktop.svg"
+install -Dm0644 "${REPO_ROOT}/data/icons/hicolor/symbolic/apps/io.wallex.Desktop-symbolic.svg" "${PKG_ROOT}/usr/share/icons/hicolor/symbolic/apps/io.wallex.Desktop-symbolic.svg"
 
 cp -a "${REPO_ROOT}/assets/." "${PKG_ROOT}/usr/share/wallex/assets/"
 rm -f "${PKG_ROOT}/usr/share/wallex/assets/io.wallex.Desktop.desktop"
