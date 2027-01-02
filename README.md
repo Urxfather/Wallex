@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" width="84" height="84" alt="Wallex Icon" />
+<img src="data/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" width="84" height="84" alt="Wallex Icon" />
 
 # ✨ Wallex
 
