@@ -1,17 +1,43 @@
 <div align="center">
 
-<img src="data/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" width="84" height="84" alt="Wallex Icon" />
+<img src="assets/banner.png" width="100%" alt="Wallex — Native Linux Wallpaper Studio Banner" />
+
+<br />
+<br />
+
+<img src="data/icons/hicolor/scalable/apps/io.wallex.Desktop.svg" width="88" height="88" alt="Wallex Adwaita Icon" />
 
 # ✨ Wallex
 
-**A fast, native Linux wallpaper studio built with Rust, GTK4, and Libadwaita.**
+### **Your Desktop, Your Style. — Discover. Personalize. Transform.**
 
-Discover curated, community, and live 4K wallpapers, organize by theme, and apply backgrounds cleanly across GNOME & Linux desktops — featuring a live adaptive frosted-glass sidebar.
+A fast, native Linux wallpaper studio built with **Rust**, **GTK4**, and **Libadwaita** — featuring an adaptive frosted-glass sidebar, 4K static & live video wallpapers, Smart GNOME Desktop Audio, and strict-confined portal integration.
 
-[![Version](https://img.shields.io/badge/Version-v2.0.1-2563eb?style=flat-square)](https://github.com/Urxfather/Wallex/releases/tag/v2.0.1)
-[![Platform](https://img.shields.io/badge/Linux-Snap%20%7C%20RPM%20%7C%20AppImage%20%7C%20DEB-3584e4?style=flat-square&logo=linux&logoColor=white)](#-download--install)
-[![Built With](https://img.shields.io/badge/Built%20with-Rust%20%2B%20GTK4-f97316?style=flat-square&logo=rust&logoColor=white)](#-building-from-source)
-[![License](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](#-license)
+<p>
+  <a href="https://github.com/Urxfather/Wallex/releases/tag/v2.0.1">
+    <img src="https://img.shields.io/github/v/release/Urxfather/Wallex?style=for-the-badge&color=2563eb&label=Release" alt="Latest Release" />
+  </a>
+  <a href="https://snapcraft.io/wallex">
+    <img src="https://img.shields.io/badge/Snap_Store-wallex-82BEA0?style=for-the-badge&logo=snapcraft&logoColor=white" alt="Snap Store" />
+  </a>
+  <a href="https://github.com/Urxfather/Wallex/releases">
+    <img src="https://img.shields.io/github/downloads/Urxfather/Wallex/total?style=for-the-badge&color=7c3aed&label=Downloads" alt="GitHub Downloads" />
+  </a>
+  <a href="#-building-from-source">
+    <img src="https://img.shields.io/badge/Rust-GTK4_%2B_Libadwaita-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Built with Rust + GTK4 + Libadwaita" />
+  </a>
+  <a href="#-license">
+    <img src="https://img.shields.io/github/license/Urxfather/Wallex?style=for-the-badge&color=22c55e" alt="MIT License" />
+  </a>
+</p>
+
+<p>
+  <a href="#-download--install"><strong>📦 Install</strong></a> &nbsp;·&nbsp;
+  <a href="#-live-demo--screenshots"><strong>🎬 Live Demo</strong></a> &nbsp;·&nbsp;
+  <a href="#-key-features"><strong>🌟 Features</strong></a> &nbsp;·&nbsp;
+  <a href="#%EF%B8%8F-architecture--tech-stack"><strong>🧱 Tech Stack</strong></a> &nbsp;·&nbsp;
+  <a href="#%EF%B8%8F-building-from-source"><strong>🛠️ Build from Source</strong></a>
+</p>
 
 </div>
 
@@ -19,40 +45,38 @@ Discover curated, community, and live 4K wallpapers, organize by theme, and appl
 
 ## 📦 Download & Install
 
-Download the latest **Snap (`v2.0.1`)** from [**GitHub Releases (`v2.0.1`)**](https://github.com/Urxfather/Wallex/releases/tag/v2.0.1), or grab **RPM / AppImage / DEB (`v2.0.0`)** from [**GitHub Releases (`v2.0.0`)**](https://github.com/Urxfather/Wallex/releases/tag/v2.0.0):
+### 🟣 Recommended — Snap Store (`v2.0.1`, Strict Confinement)
 
-| Format | Target | Download |
-| :--- | :--- | :--- |
-| 🟣 **Snap (`v2.0.1`)** | Strict-confined Linux (`amd64`) | [**Snap Store (`wallex`)**](https://snapcraft.io/wallex) · [**`wallex_2.0.1_amd64.snap`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.1/wallex_2.0.1_amd64.snap) |
-| 📦 **RPM Package (`v2.0.0`)** | Fedora (`x86_64`) | [**`wallex-2.0.0-1.fc45.x86_64.rpm`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex-2.0.0-1.fc45.x86_64.rpm) |
-| 🚀 **AppImage (`v2.0.0`)** | Portable Linux (`x86_64`) | [**`Wallex-2.0.0-x86_64.AppImage`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/Wallex-2.0.0-x86_64.AppImage) |
-| 🐧 **DEB Package (`v2.0.0`)** | Debian / Ubuntu (`amd64`) | [**`wallex_2.0.0_amd64.deb`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex_2.0.0_amd64.deb) |
-| 🧊 **Flatpak (Flathub)** | Cross-Distro Linux (`x86_64`) | [**Manifest & Metadata (`io.wallex.Desktop`)**](packaging/flatpak/io.wallex.Desktop.yml) |
-
-### Quick Install
-
-**Snap (strict confinement — [View on Snap Store](https://snapcraft.io/wallex)):**
-
-[![Get it from the Snap Store](https://snapcraft.io/en/dark/install.svg)](https://snapcraft.io/wallex)
+<div align="left">
+  <a href="https://snapcraft.io/wallex">
+    <img src="https://snapcraft.io/en/dark/install.svg" alt="Get it from the Snap Store" />
+  </a>
+</div>
 
 ```bash
-# Install from the Snap Store (latest/stable):
 sudo snap install wallex
 snap run wallex
-
-# Or install the downloaded release artifact locally:
-sudo snap install --dangerous ./wallex_2.0.1_amd64.snap
 ```
 
-**Flatpak (Flathub — pending approval / local build):**
-```bash
-# Once published on Flathub:
-flatpak install flathub io.wallex.Desktop
-flatpak run io.wallex.Desktop
+### 📋 All Distribution Packages
 
-# Or build locally from source:
-./scripts/build-flatpak.sh
-flatpak install --user dist/io.wallex.Desktop-2.0.0-x86_64.flatpak
+| Format | Target | Version | Download |
+| :--- | :--- | :---: | :--- |
+| 🟣 **Snap** | Strict-confined Linux (`amd64`) | `v2.0.1` | [**Snap Store (`wallex`)**](https://snapcraft.io/wallex) · [**`wallex_2.0.1_amd64.snap`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.1/wallex_2.0.1_amd64.snap) |
+| 📦 **RPM** | Fedora (`x86_64`) | `v2.0.0` | [**`wallex-2.0.0-1.fc45.x86_64.rpm`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex-2.0.0-1.fc45.x86_64.rpm) |
+| 🚀 **AppImage** | Portable Linux (`x86_64`) | `v2.0.0` | [**`Wallex-2.0.0-x86_64.AppImage`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/Wallex-2.0.0-x86_64.AppImage) |
+| 🐧 **DEB** | Debian / Ubuntu (`amd64`) | `v2.0.0` | [**`wallex_2.0.0_amd64.deb`**](https://github.com/Urxfather/Wallex/releases/download/v2.0.0/wallex_2.0.0_amd64.deb) |
+| 🧊 **Flatpak** | Cross-Distro Linux (`x86_64`) | `v2.0.0` | [**Manifest (`io.wallex.Desktop`)**](packaging/flatpak/io.wallex.Desktop.yml) |
+
+<details>
+<summary><strong>⚡ Quick Install Commands (RPM, AppImage, DEB, Flatpak & Live Wallpaper Setup)</strong></summary>
+
+<br />
+
+**Local Snap Artifact (`v2.0.1`):**
+```bash
+sudo snap install --dangerous ./wallex_2.0.1_amd64.snap
+snap run wallex
 ```
 
 **Fedora (RPM):**
@@ -71,70 +95,119 @@ chmod +x Wallex-2.0.0-x86_64.AppImage
 sudo apt install ./wallex_2.0.0_amd64.deb
 ```
 
-*(Optional)* For hardware-composited GNOME Wayland live video wallpapers:
+**Flatpak (Local Build):**
+```bash
+./scripts/build-flatpak.sh
+flatpak install --user dist/io.wallex.Desktop-2.0.0-x86_64.flatpak
+```
+
+*(Optional)* **Hardware-composited GNOME Wayland live video wallpapers:**
 ```bash
 /usr/libexec/wallex/setup-waywallen.sh
 ```
 
----
-
-## 📸 Screenshots
-
-### 🔍 Explore Dashboard
-**Explore:** Discover and browse wallpapers in one place.
-
-![Explore Dashboard](assets/screenshots/explore-dashboard.gif)
+</details>
 
 ---
 
-### 🗂️ Categories
-**Categories:** Find wallpapers through organized categories.
+## 🎬 Live Demo & Screenshots
 
-![Categories Dashboard](assets/screenshots/categories.png)
+### 🔍 Explore Dashboard *(Animated Walkthrough)*
+
+> Discover and browse curated, community, and local wallpapers in one unified gallery with real-time adaptive frosted-glass theming.
+
+<div align="center">
+  <img src="assets/screenshots/explore-dashboard.gif" width="100%" alt="Wallex Explore Dashboard Animated Demo" />
+</div>
+
+<br />
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🗂️ Categories</h4>
+      <p>Find wallpapers through organized themes with live counts and newest-first previews.</p>
+      <img src="assets/screenshots/categories.png" width="100%" alt="Categories Dashboard" />
+    </td>
+    <td width="50%" valign="top">
+      <h4>🎬 Live Wallpapers</h4>
+      <p>Enjoy hardware-accelerated 4K MP4/WebM animated wallpapers on your desktop.</p>
+      <img src="assets/screenshots/live-wallpapers.png" width="100%" alt="Live Wallpapers Dashboard" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🌐 Community & My Media</h4>
+      <p>Explore community picks or import local images &amp; MP4s privately on your PC.</p>
+      <img src="assets/screenshots/community.png" width="100%" alt="Community Dashboard" />
+    </td>
+    <td width="50%" valign="top">
+      <h4>💻 My Devices</h4>
+      <p>View active display wallpaper state and manage connected monitors.</p>
+      <img src="assets/screenshots/my-devices.png" width="100%" alt="My Devices Dashboard" />
+    </td>
+  </tr>
+</table>
 
 ---
 
-### 🎬 Live Wallpapers
-**Live Wallpapers:** Enjoy animated wallpapers on your desktop.
+## 🌟 Key Features
 
-![Live Wallpapers Dashboard](assets/screenshots/live-wallpapers.png)
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🎨 Adaptive Frosted-Glass Sidebar</h4>
+      <p>Dynamically tints the sidebar glass in OKLab color space from hovered, scrolled, or previewed wallpapers — with <strong>Expanded</strong>, <strong>Compact</strong>, and <strong>Collapsed</strong> modes.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🎬 Hardware Live Wallpapers</h4>
+      <p>4K MP4 &amp; WebM desktop playback powered by <a href="https://github.com/waywallen/waywallen">Waywallen</a> with Vulkan/VA-API decode, <code>New</code> badges, and smooth in-app previews.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🔊 Smart GNOME Desktop Audio</h4>
+      <p>Audio plays automatically only when viewing the bare GNOME desktop, and mutes instantly over windows, Overview, App Grid, Alt+Tab, and lock screens.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🔒 Strict Confinement &amp; Portals</h4>
+      <p>Applies wallpapers safely via <code>org.freedesktop.portal.Wallpaper</code> with Wayland/X11 parent-window association and keyring-backed credential storage.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>💾 Local-First My Media</h4>
+      <p>Import personal images, folders, and local MP4 live wallpapers directly on your PC — never auto-uploaded to external servers.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>📴 Offline Mode &amp; LRU Cache</h4>
+      <p>Automatic offline detection (<strong>Downloads</strong> / <strong>Continue Offline</strong>) and configurable LRU cache limit (<strong>100 MB – 1 GB</strong>) in Settings.</p>
+    </td>
+  </tr>
+</table>
 
 ---
 
-### 🌐 Community
-**Community:** Discover wallpapers and connect with the community.
+## 🧱 Architecture & Tech Stack
 
-![Community Dashboard](assets/screenshots/community.png)
-
----
-
-### 💻 My Devices
-**My Devices:** View and manage your connected devices.
-
-![My Devices Dashboard](assets/screenshots/my-devices.png)
-
----
-
-## 🌟 What's in Wallex v2.0.0
-
-- 🎨 **Adaptive Frosted-Glass Sidebar** — Dynamically tints the sidebar glass from hovered, scrolled, or previewed wallpapers in real time.
-- 🔍 **Explore & Full-Resolution Previews** — Fast browsing across curated, community, and local collections with crisp high-resolution previews and **New** badges.
-- 🗂️ **Organized Categories** — Browse wallpapers across themed categories with synchronized live counts and custom category creation in Admin.
-- 🎬 **Live Video Wallpapers (MP4 & WebM)** — Hardware-accelerated desktop playback powered by [Waywallen](https://github.com/waywallen/waywallen) with newest-first ordering, `New` badges, and immediate refresh after publishing.
-- 🔊 **Smart GNOME Desktop Audio** — Live wallpaper audio automatically plays only when viewing the bare GNOME desktop, and immediately mutes over application windows, Overview, App Grid, Alt+Tab, notifications, and lock screens without interrupting video playback.
-- ⚡ **Faster Uploads & Bulk Folder Import** — Upload entire live wallpaper folders in one queue with automatic frame thumbnails, speed/ETA telemetry, cancel, and retry.
-- 📴 **Offline Mode & Cache Control** — Graceful offline startup switcher (**Downloads** / **Continue Offline**) and configurable LRU cache limit (**100 MB – 1 GB**) in Settings.
+| Layer | Technology |
+| :--- | :--- |
+| **Language** | Rust (2021 Edition) |
+| **UI Toolkit** | GTK4 (`gtk4-rs`) + Libadwaita (`libadwaita-rs`) |
+| **Local Storage** | SQLite (`rusqlite`) + LRU Disk Thumbnail Cache |
+| **Live Engine** | [Waywallen](https://github.com/waywallen/waywallen) + GNOME Shell Extension (`desktopAudio.js`) |
+| **Sandboxing** | XDG Desktop Portals (`SetWallpaperFile`), Snap `core24`, Flatpak |
 
 ---
 
 ## 🛠️ Building from Source
 
-#### Requirements (Fedora)
+#### 1. Install Dependencies (Fedora)
 ```bash
 sudo dnf install gtk4-devel libadwaita-devel graphene-devel sqlite-devel rust cargo
 ```
 
-#### Build & Run
+#### 2. Clone, Build & Run
 ```bash
 git clone https://github.com/Urxfather/Wallex.git
 cd Wallex
@@ -146,5 +219,10 @@ cargo build --release
 
 ## 📄 License
 
-Licensed under the **MIT License**.  
-Waywallen and `waywallen-display` (`waywallen-gnome`) notices are located in [`assets/licenses/`](assets/licenses/).
+Licensed under the **MIT License** — see [`LICENSE`](LICENSE) for details.  
+Waywallen and `waywallen-display` notices are located in [`assets/licenses/`](assets/licenses/).
+
+<div align="center">
+  <br />
+  <sub>Built with ❤️ for the Linux desktop · <a href="https://github.com/Urxfather/Wallex/stargazers">⭐ Star Wallex on GitHub</a></sub>
+</div>
